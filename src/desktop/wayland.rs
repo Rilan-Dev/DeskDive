@@ -1,8 +1,7 @@
-//! Optional, capture-only Wayland path. Compositors differ in how they expose
-//! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
-//! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME uses a
-//! session-scoped ScreenCast portal stream, also available as a KDE fallback.
-//! No global input capabilities are assumed in a Wayland session.
+//! Optional Wayland path: screenshots via grim or KDE Plasma's KWin
+//! ScreenShot2 (with Spectacle/portal fallback), plus optional KDE Plasma
+//! pointer and keyboard injection through org_kde_kwin_fake_input. No physical
+//! input monitoring is assumed in a Wayland session.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -17,6 +16,7 @@ use std::time::{Duration, Instant};
 use zbus::{Fd, OwnedVariant, Variant};
 
 use super::kwin::{self, LogicalOutput};
+use super::wayland_input::KWinInput;
 use super::*;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,7 +32,11 @@ struct WaylandMonitor {
 pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     capture: Arc<Mutex<CaptureSession>>,
+    input: Option<Arc<Mutex<KWinInput>>>,
+    input_reason: Option<String>,
 }
+
+const WAYLAND_INPUT_ENV: &str = "DESKDIVE_WAYLAND_INPUT";
 
 enum CaptureSession {
     Single { tool: CaptureTool, bounds: Rect },
@@ -1247,12 +1251,27 @@ fn map_spectacle_frame(
     Ok(canvas)
 }
 
-fn unavailable() -> DesktopError {
-    DesktopError::Unavailable("Wayland input".into())
-}
-
 fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
     matches!(error, DesktopError::Unavailable(_))
+}
+
+fn map_native_to_logical(
+    monitors: &[(Rect, Rect)],
+    x: i32,
+    y: i32,
+) -> Result<(f64, f64), DesktopError> {
+    let (native, logical) = monitors
+        .iter()
+        .copied()
+        .find(|(native, _)| native.contains(x, y))
+        .ok_or_else(|| {
+            DesktopError::InvalidInput(format!("pointer ({x}, {y}) is outside Wayland monitors"))
+        })?;
+    let sx = f64::from(native.width) / f64::from(logical.width.max(1));
+    let sy = f64::from(native.height) / f64::from(logical.height.max(1));
+    let lx = f64::from(logical.x) + f64::from(x - native.x) / sx;
+    let ly = f64::from(logical.y) + f64::from(y - native.y) / sy;
+    Ok((lx, ly))
 }
 
 impl Plasma {
@@ -1321,7 +1340,59 @@ impl WaylandDesktop {
         )
     }
 
+    fn input_opt_in_from(value: Option<&str>) -> bool {
+        value.is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "experimental"
+            )
+        })
+    }
+
+    fn input_opt_in() -> bool {
+        let value = std::env::var(WAYLAND_INPUT_ENV).ok();
+        Self::input_opt_in_from(value.as_deref())
+    }
+
+    fn connect_input() -> (Option<Arc<Mutex<KWinInput>>>, Option<String>) {
+        if CaptureTool::detect() != CaptureTool::KWin {
+            return (
+                None,
+                Some(
+                    "Wayland input injection is currently available on KDE Plasma Wayland only"
+                        .into(),
+                ),
+            );
+        }
+        if !Self::input_opt_in() {
+            return (
+                None,
+                Some(format!(
+                    "Wayland input injection is disabled by default because physical input takeover and double-Escape are not monitored on native Wayland; set {WAYLAND_INPUT_ENV}=1 to opt in to experimental input"
+                )),
+            );
+        }
+        match KWinInput::connect() {
+            Ok(input) => (Some(Arc::new(Mutex::new(input))), None),
+            Err(error) => {
+                tracing::debug!("Wayland input injection unavailable: {error}");
+                (None, Some(error.to_string()))
+            }
+        }
+    }
+
+    fn input(&self) -> Result<&Arc<Mutex<KWinInput>>, DesktopError> {
+        self.input.as_ref().ok_or_else(|| {
+            DesktopError::Unavailable(
+                self.input_reason
+                    .clone()
+                    .unwrap_or_else(|| "Wayland input".into()),
+            )
+        })
+    }
+
     pub fn new() -> Result<Self, DesktopError> {
+        let (input, input_reason) = Self::connect_input();
         let session = match CaptureTool::detect() {
             CaptureTool::KWin => Self::new_kwin()?,
             CaptureTool::Portal => CaptureSession::Portal(portal::Session::open()?),
@@ -1330,7 +1401,79 @@ impl WaylandDesktop {
         Ok(Self {
             core: Arc::default(),
             capture: Arc::new(Mutex::new(session)),
+            input,
+            input_reason,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_input_for_test(input: Arc<Mutex<KWinInput>>) -> Self {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        Self {
+            core: Arc::default(),
+            capture: Arc::new(Mutex::new(CaptureSession::Single {
+                tool: CaptureTool::Grim,
+                bounds,
+            })),
+            input: Some(input),
+            input_reason: None,
+        }
+    }
+
+    fn input_status(&self) -> InputInjectionStatus {
+        match &self.input {
+            Some(input) => {
+                let keyboard_ready = input.lock().unwrap().keyboard_ready();
+                InputInjectionStatus {
+                    pointer_ready: true,
+                    pointer_detail: "via org_kde_kwin_fake_input".into(),
+                    keyboard_ready,
+                    keyboard_detail: if keyboard_ready {
+                        "via compositor XKB keymap".into()
+                    } else {
+                        "compositor did not provide an XKB keymap".into()
+                    },
+                }
+            }
+            None => {
+                let reason = self
+                    .input_reason
+                    .clone()
+                    .unwrap_or_else(|| "Wayland input unavailable".into());
+                InputInjectionStatus {
+                    pointer_ready: false,
+                    pointer_detail: reason.clone(),
+                    keyboard_ready: false,
+                    keyboard_detail: reason,
+                }
+            }
+        }
+    }
+
+    fn native_to_logical(&self, x: i32, y: i32) -> Result<(f64, f64), DesktopError> {
+        let mut capture = self.capture.lock().unwrap();
+        let pairs: Vec<(Rect, Rect)> = match &mut *capture {
+            CaptureSession::Single { bounds, .. } => vec![(*bounds, *bounds)],
+            CaptureSession::Plasma(session) => {
+                session.refresh()?;
+                session
+                    .monitors
+                    .iter()
+                    .map(|monitor| (monitor.info.bounds, monitor.logical))
+                    .collect()
+            }
+            CaptureSession::Portal(session) => {
+                let info = session.monitor()?;
+                vec![(info.bounds, info.logical_bounds())]
+            }
+        };
+        drop(capture);
+        map_native_to_logical(&pairs, x, y)
     }
 
     fn new_grim() -> Result<CaptureSession, DesktopError> {
@@ -1430,6 +1573,10 @@ impl Driver for WaylandDesktop {
         Some(tool.name())
     }
 
+    fn input_injection_status(&self) -> Option<InputInjectionStatus> {
+        Some(WaylandDesktop::input_status(self))
+    }
+
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
         match &mut *self.capture.lock().unwrap() {
             CaptureSession::Single { bounds, .. } => Ok(vec![MonitorInfo {
@@ -1472,20 +1619,40 @@ impl Driver for WaylandDesktop {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        let (lx, ly) = self.native_to_logical(x, y)?;
+        let input = self.input()?.clone();
+        input.lock().unwrap().move_to(lx, ly)
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        input.lock().unwrap().button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        input.lock().unwrap().wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        input.lock().unwrap().key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        let core = self.core.clone();
+        let planned = input.lock().unwrap().plan_text(text)?;
+        let token = core.interrupt_token();
+        for steps in planned.chars {
+            tokio::task::yield_now().await;
+            {
+                let _held = core.lock_held();
+                if token.is_cancelled() || core.interrupted() {
+                    return Err(DesktopError::Cancelled);
+                }
+                input.lock().unwrap().send_steps(&steps)?;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         // No physical input monitoring is claimed, so there is nothing to report.
@@ -1495,6 +1662,10 @@ impl Driver for WaylandDesktop {
     fn caps(&self) -> Capabilities {
         Capabilities {
             capture: true,
+            input_injection: self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.lock().unwrap().keyboard_ready()),
             ..Capabilities::default()
         }
     }
@@ -1522,6 +1693,8 @@ mod tests {
                 tool: CaptureTool::Grim,
                 bounds,
             })),
+            input: None,
+            input_reason: None,
         }
     }
 
@@ -2308,6 +2481,106 @@ mod tests {
         assert!(caps.capture);
         assert!(!caps.input_injection && !caps.physical_input_monitoring);
         assert!(!caps.capture_exclusion);
+    }
+
+    #[test]
+    fn wayland_input_requires_explicit_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("no"), Some("off")] {
+            assert!(!WaylandDesktop::input_opt_in_from(value), "{value:?}");
+        }
+        for value in [Some("1"), Some("true"), Some(" YES "), Some("experimental")] {
+            assert!(WaylandDesktop::input_opt_in_from(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_wayland_input_reports_the_reason_without_claiming_caps() {
+        let mut desktop = desktop();
+        desktop.input_reason = Some("disabled for test".into());
+        let caps = desktop.caps();
+        assert!(!caps.input_injection && !caps.physical_input_monitoring);
+        let status = DesktopBackend::input_injection_status(&desktop).unwrap();
+        assert!(!status.pointer_ready && !status.keyboard_ready);
+        assert!(status.pointer_detail.contains("disabled for test"));
+        assert!(status.keyboard_detail.contains("disabled for test"));
+    }
+
+    #[test]
+    fn pointer_mapping_rejects_coordinates_after_a_monitor_shrinks() {
+        let desktop = desktop();
+        {
+            let mut capture = desktop.capture.lock().unwrap();
+            if let CaptureSession::Single { bounds, .. } = &mut *capture {
+                *bounds = Rect {
+                    x: 0,
+                    y: 0,
+                    width: 300,
+                    height: 150,
+                };
+            }
+        }
+        assert_eq!(desktop.native_to_logical(299, 149).unwrap(), (299.0, 149.0));
+        {
+            let mut capture = desktop.capture.lock().unwrap();
+            if let CaptureSession::Single { bounds, .. } = &mut *capture {
+                *bounds = Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                };
+            }
+        }
+        assert!(matches!(
+            desktop.native_to_logical(299, 149),
+            Err(DesktopError::InvalidInput(_))
+        ));
+        assert_eq!(desktop.native_to_logical(99, 99).unwrap(), (99.0, 99.0));
+    }
+
+    #[test]
+    fn native_pointer_coordinates_map_to_logical_output_space() {
+        let pairs = [
+            (
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ),
+            (
+                Rect {
+                    x: 2400,
+                    y: 0,
+                    width: 1440,
+                    height: 2560,
+                },
+                Rect {
+                    x: 1920,
+                    y: 0,
+                    width: 1200,
+                    height: 2133,
+                },
+            ),
+        ];
+        assert_eq!(
+            map_native_to_logical(&pairs, 100, 50).unwrap(),
+            (100.0, 50.0)
+        );
+        let (x, y) = map_native_to_logical(&pairs, 2400 + 720, 1280).unwrap();
+        assert!((x - 2520.0).abs() < 0.001, "{x}");
+        assert!((y - 1066.5).abs() < 0.1, "{y}");
+        assert!(matches!(
+            map_native_to_logical(&pairs, 2000, 0),
+            Err(DesktopError::InvalidInput(_))
+        ));
     }
 }
 
