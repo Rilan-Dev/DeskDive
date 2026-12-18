@@ -85,6 +85,11 @@ cc = "1.14"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-backend = "0.3"
 
+[[bin]]
+name = "deskdive-input-beacon"
+path = "src/bin/deskdive-input-beacon.rs"
+required-features = ["wayland"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

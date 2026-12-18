@@ -165,7 +165,7 @@ fn extensions(report: &mut Report) {
 async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
     use deskdive::session::Session;
     #[cfg(feature = "wayland")]
-    {
+    let beacon_probe = {
         use deskdive::desktop::wayland::CaptureTool;
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
@@ -192,7 +192,36 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
                 registration.fix.unwrap_or_default(),
             );
         }
-    }
+        let probe = deskdive::input_beacon::probe();
+        match &probe {
+            Ok(snapshot) if snapshot.monitored > 0 => report.check(
+                "Input beacon",
+                true,
+                format!(
+                    "connected at {} ({} physical input devices)",
+                    snapshot.path.display(),
+                    snapshot.monitored
+                ),
+                "",
+            ),
+            Ok(snapshot) => report.check(
+                "Input beacon",
+                false,
+                format!(
+                    "connected at {} but monitors 0 physical input devices",
+                    snapshot.path.display()
+                ),
+                "check read access to /dev/input/event* or rerun deskdive register --input-beacon --no-root",
+            ),
+            Err(error) => report.check(
+                "Input beacon",
+                false,
+                error.clone(),
+                "run deskdive register --input-beacon (or --no-root if you manage /dev/input access yourself)",
+            ),
+        }
+        probe
+    };
     let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";
 
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
@@ -227,7 +256,7 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             status.pointer_detail.clone()
         };
         let fix = if disabled_by_default {
-            "Wayland input is experimental and disabled by default because physical input takeover is not detected; set DESKDIVE_WAYLAND_INPUT=1 to opt in"
+            "Wayland input is experimental and disabled by default; install the input beacon with deskdive register --input-beacon and set DESKDIVE_WAYLAND_INPUT=1 to opt in"
         } else {
             "on KDE run deskdive register --overwrite and restart DeskDive; otherwise use --session x11 to drive XWayland windows only"
         };
@@ -256,12 +285,36 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             "use --session x11 to drive XWayland windows only",
         );
     }
-    report.check(
-        "Physical input monitoring",
-        false,
-        "not available on Wayland yet; physical takeover is not detected",
-        "use --session x11 to drive XWayland windows only",
-    );
+    let physical = caps.physical_input_monitoring;
+    #[cfg(feature = "wayland")]
+    let detail = if physical {
+        beacon_probe
+            .as_ref()
+            .ok()
+            .filter(|snapshot| snapshot.monitored > 0)
+            .map(|snapshot| {
+                format!(
+                    "via deskdive-input-beacon at {} ({} physical input devices)",
+                    snapshot.path.display(),
+                    snapshot.monitored
+                )
+            })
+            .unwrap_or_else(|| "via deskdive-input-beacon".into())
+    } else {
+        "not available; physical takeover is not detected".to_owned()
+    };
+    #[cfg(not(feature = "wayland"))]
+    let detail = if physical {
+        "via deskdive-input-beacon".to_owned()
+    } else {
+        "not available; physical takeover is not detected".to_owned()
+    };
+    let fix = if physical {
+        ""
+    } else {
+        "install the input beacon with deskdive register --input-beacon (or --no-root if you manage /dev/input access yourself); use --session x11 to drive XWayland windows only"
+    };
+    report.check("Physical input monitoring", physical, detail, fix);
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {
