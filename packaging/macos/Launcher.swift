@@ -5,26 +5,38 @@ import AppKit
 final class Launcher: NSObject, NSApplicationDelegate {
     private let child = Process()
     private let input = Pipe()
-    private var status: NSStatusItem?
     private var quitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        status = item
-        if let icon = NSImage(named: "DeskDiveTemplate") {
-            icon.isTemplate = true
-            item.button?.image = icon
-        } else {
-            item.button?.title = "DD"
+        // A resident daemon already owns the desktop. An attached text client
+        // would wait on our private stdin forever with no UI of its own.
+        let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/deskdive")
+        let probe = Process()
+        probe.executableURL = binary
+        probe.arguments = ["daemon", "status", "--json"]
+        probe.standardInput = FileHandle.nullDevice
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        probe.terminationHandler = { process in
+            DispatchQueue.main.async {
+                if process.terminationStatus == 0 {
+                    NSApp.terminate(nil)
+                } else {
+                    self.startSession(binary)
+                }
+            }
         }
-        item.button?.toolTip = "DeskDive"
-        item.button?.setAccessibilityLabel("DeskDive")
-        let menu = NSMenu()
-        menu.addItem(withTitle: "Quit DeskDive", action: #selector(NSApplication.terminate(_:)),
-                     keyEquivalent: "q")
-        item.menu = menu
+        do {
+            try probe.run()
+        } catch {
+            showError()
+            NSApp.terminate(nil)
+        }
+    }
 
-        child.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/deskdive")
+    private func startSession(_ binary: URL) {
+        // The native DeskDive tray owns the menu and Quit action.
+        child.executableURL = binary
         child.arguments = ["run", "--text-only"]
         child.standardInput = input
         child.standardOutput = FileHandle.nullDevice

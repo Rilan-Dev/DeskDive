@@ -15,7 +15,6 @@ swiftc -O packaging/macos/Launcher.swift -o "$contents/MacOS/DeskDive"
 version=$("$out/release/deskdive" --version | awk '{print $2}')
 swift packaging/macos/Icon.swift "$tmp"
 iconutil -c icns "$tmp/DeskDive.iconset" -o "$contents/Resources/DeskDive.icns"
-cp "$tmp"/DeskDiveTemplate*.png "$contents/Resources/"
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

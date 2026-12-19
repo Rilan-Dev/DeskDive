@@ -1,8 +1,8 @@
-// Render the DeskDive folded pointer at native icon and status item sizes.
+// Render the DeskDive folded pointer at native Finder icon sizes.
 import AppKit
 
 let destination = URL(fileURLWithPath: CommandLine.arguments[1])
-func render(_ size: Int, _ name: String, template: Bool = false) throws {
+func render(_ size: Int, _ name: String) throws {
     let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -12,21 +12,19 @@ func render(_ size: Int, _ name: String, template: Bool = false) throws {
     defer { NSGraphicsContext.restoreGraphicsState() }
     let scale = CGFloat(size) / 1024
     context.cgContext.scaleBy(x: scale, y: scale)
-    if !template {
-        let tile = NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824),
-                                xRadius: 190, yRadius: 190)
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
-        shadow.shadowOffset = NSSize(width: 0, height: -16)
-        shadow.shadowBlurRadius = CGFloat(size) * 0.026
-        NSGraphicsContext.saveGraphicsState()
-        shadow.set()
-        NSColor.white.setFill()
-        tile.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        NSGradient(starting: .white, ending: NSColor(white: 0.91, alpha: 1))!.draw(in: tile, angle: -90)
-    }
-    let margin: CGFloat = template ? 68 : 229
+    let tile = NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824),
+                            xRadius: 190, yRadius: 190)
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
+    shadow.shadowOffset = NSSize(width: 0, height: -16)
+    shadow.shadowBlurRadius = CGFloat(size) * 0.026
+    NSGraphicsContext.saveGraphicsState()
+    shadow.set()
+    NSColor.white.setFill()
+    tile.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSGradient(starting: .white, ending: NSColor(white: 0.91, alpha: 1))!.draw(in: tile, angle: -90)
+    let margin: CGFloat = 229
     func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
         let width = 1024 - 2 * margin
         return NSPoint(x: margin + x * width, y: margin + y * width)
@@ -41,11 +39,8 @@ func render(_ size: Int, _ name: String, template: Bool = false) throws {
         color.setFill()
         path.fill()
     }
-    polygon([wing, fold, top, tip], template ? .black :
-        NSColor(srgbRed: 0.88, green: 0.31, blue: 0.15, alpha: 1))
-    if !template {
-        polygon([fold, top, tip], NSColor(srgbRed: 0.68, green: 0.21, blue: 0.10, alpha: 1))
-    }
+    polygon([wing, fold, top, tip], NSColor(srgbRed: 0.88, green: 0.31, blue: 0.15, alpha: 1))
+    polygon([fold, top, tip], NSColor(srgbRed: 0.68, green: 0.21, blue: 0.10, alpha: 1))
     try bitmap.representation(using: .png, properties: [:])!.write(to: destination.appendingPathComponent(name))
 }
 for size in [16, 32, 128, 256, 512] {
@@ -53,5 +48,3 @@ for size in [16, 32, 128, 256, 512] {
     try render(size, base + ".png")
     try render(size * 2, base + "@2x.png")
 }
-try render(18, "DeskDiveTemplate.png", template: true)
-try render(36, "DeskDiveTemplate@2x.png", template: true)
