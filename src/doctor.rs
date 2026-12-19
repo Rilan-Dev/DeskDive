@@ -228,6 +228,18 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
         Ok(desktop) => desktop,
         Err(e) => {
             report.check("Wayland capture", false, e.to_string(), fix);
+            report.check(
+                "Input injection",
+                false,
+                "unavailable because the Wayland desktop backend could not start",
+                "use --session x11 to drive XWayland windows only",
+            );
+            report.check(
+                "Physical input monitoring",
+                false,
+                "unavailable because the Wayland desktop backend could not start",
+                "use --session x11 to drive XWayland windows only",
+            );
             return Ok(());
         }
     };
