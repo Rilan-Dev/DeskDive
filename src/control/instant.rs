@@ -1,53 +1,8 @@
 //! Recognizes exact local commands and hands their updates to the control gate.
 use url::Url;
 
-use super::{Action, ControlError, NormPoint, ResultMsg, Target, Update, native, work};
-use crate::desktop::{Primitive, Receipt, WindowInfo};
-use tokio::time::Instant;
-
-/// Only called by the owner after normal submission and any required review.
-/// These targets are already known. Neither grounding nor model verification is needed.
-pub(super) async fn execute(
-    work: &mut work::Work,
-    update: Update,
-) -> Result<ResultMsg, ControlError> {
-    let receipt = match update {
-        Update::Ready(Action::Scroll {
-            target: Target::Point(target),
-            delta,
-        }) => {
-            let before = work.before().await?;
-            work.apply(before.observation_id, Primitive::Scroll { target, delta })
-                .await?
-        }
-        Update::Ready(Action::Key { chord }) => {
-            let before = work.capture(work.capture_request.clone()).await?;
-            if !is_browser(before.active_window.as_ref()) {
-                return Ok(ResultMsg::Failed(
-                    "Focused window is no longer a browser".into(),
-                ));
-            }
-            work.apply(before.observation_id, Primitive::Key { chord })
-                .await?
-        }
-        Update::SemanticAction { intent, target, .. } if intent == "open_url" => {
-            let before = work.before().await?;
-            let started_at = Instant::now();
-            work.wait(native::launch(&intent, &target)).await?;
-            Receipt {
-                observation_id: before.observation_id,
-                started_at,
-                completed_at: Instant::now(),
-            }
-        }
-        _ => {
-            return Err(ControlError::InvalidRequest(
-                "Unsupported local command".into(),
-            ));
-        }
-    };
-    Ok(work::executed(receipt, None))
-}
+use super::{Action, NormPoint, Target, Update};
+use crate::desktop::WindowInfo;
 
 pub(super) fn parse(text: &str) -> Option<Update> {
     let text = text.trim();
@@ -87,13 +42,18 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let chord = match phrase.trim_end_matches(['.', '!', '。', '！']) {
-        "next tab" | "下一个标签页" => vec!["Ctrl".into(), "Tab".into()],
-        "previous tab" | "prev tab" | "上一个标签页" => {
-            vec!["Ctrl".into(), "Shift".into(), "Tab".into()]
-        }
+    let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
+    let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
+        "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
+        "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
+        "select all" | "全选" => &[modifier, "a"],
+        "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
+        "back" | "go back" | "后退" | "返回上一页" => &back,
+        "forward" | "go forward" | "前进" => &forward,
+        "find" | "查找" | "页内查找" => &[modifier, "f"],
         _ => return None,
     };
+    let chord = keys.iter().map(|key| (*key).to_owned()).collect();
     Some(Update::Ready(Action::Key { chord }))
 }
 
@@ -135,7 +95,7 @@ fn scroll_delta(phrase: &str) -> Option<i32> {
     }
 }
 
-fn is_browser(window: Option<&WindowInfo>) -> bool {
+pub(super) fn is_browser(window: Option<&WindowInfo>) -> bool {
     const NAMES: &[&str] = &[
         "firefox", "chrome", "chromium", "brave", "safari", "vivaldi", "opera",
     ];
@@ -165,15 +125,21 @@ fn is_browser(window: Option<&WindowInfo>) -> bool {
     ];
     let Some(window) = window else { return false };
     let boundary = |c: char| !c.is_alphanumeric();
-    if let Some(app) = window
+    let app = window
         .app
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // Windows reports window classes here. Electron shares Chromium's classes.
+    let generic = app.starts_with("chrome_widgetwin_")
+        || matches!(
+            app.as_str(),
+            "chrome_renderwidgethosthwnd" | "mozillawindowclass"
+        );
+    if !app.is_empty() && !generic {
         // Hyphenated app IDs such as google-chrome and microsoft-edge split into tokens.
         return app
-            .to_ascii_lowercase()
             .split(boundary)
             .any(|token| NAMES.contains(&token) || matches!(token, "msedge" | "edge" | "arc"));
     }
@@ -255,6 +221,7 @@ mod tests {
     #[test]
     fn tab_switching_requires_a_browser_name_or_token() {
         let window = |app: &str, title: &str| WindowInfo {
+            editable: None,
             id: String::new(),
             title: title.into(),
             app: Some(app.into()),
@@ -270,6 +237,34 @@ mod tests {
         let previous = Some(Update::Ready(Action::Key {
             chord: vec!["Ctrl".into(), "Shift".into(), "Tab".into()],
         }));
+        for app in [
+            "Chrome_WidgetWin_1",
+            "chrome_widgetwin_0",
+            "Chrome_WidgetWin_2",
+            "Chrome_RenderWidgetHostHWND",
+        ] {
+            assert_eq!(
+                parse_browser(
+                    "next tab",
+                    Some(&window(app, "main.rs — Visual Studio Code"))
+                ),
+                None
+            );
+            for title in ["Inbox — Google Chrome", "Inbox — Microsoft Edge"] {
+                assert_eq!(parse_browser("next tab", Some(&window(app, title))), next);
+            }
+        }
+        assert_eq!(
+            parse_browser(
+                "next tab",
+                Some(&window("MozillaWindowClass", "Docs — Mozilla Firefox"))
+            ),
+            next
+        );
+        assert_eq!(
+            parse_browser("next tab", Some(&window("MozillaWindowClass", "Notes"))),
+            None
+        );
         assert_eq!(parse_browser("next tab", Some(&firefox)), next);
         assert_eq!(parse_browser("下一个标签页", Some(&chrome)), next);
         for text in ["previous tab", "prev tab", "上一个标签页"] {
@@ -317,6 +312,34 @@ mod tests {
             "open https://example.com/\0abc",
         ] {
             assert_eq!(parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_are_exact_and_require_browser_focus() {
+        let mut window = WindowInfo {
+            editable: None,
+            id: String::new(),
+            title: "Inbox".into(),
+            app: Some("Firefox".into()),
+            bounds: None,
+        };
+        for text in [
+            "select all and press delete",
+            "find foo",
+            "全选然后删除",
+            "刷新并提交",
+        ] {
+            assert_eq!(parse_browser(text, Some(&window)), None, "{text}");
+        }
+        assert_eq!(
+            parse_browser("  SELECT   ALL！ ", Some(&window)),
+            parse_browser("全选", Some(&window))
+        );
+        window.app = Some("Editor".into());
+        for text in ["select all", "刷新", "back", "forward", "查找"] {
+            assert_eq!(parse_browser(text, Some(&window)), None);
+            assert_eq!(parse_browser(text, None), None);
         }
     }
 }

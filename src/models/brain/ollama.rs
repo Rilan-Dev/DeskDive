@@ -36,6 +36,7 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
                     id,
                     name,
                     arguments,
+                    extra_content: None,
                 },
             );
         }
@@ -59,4 +60,8 @@ pub(super) fn assistant(reply: &Reply) -> Result<Value, ModelError> {
         message["tool_calls"] = Value::Array(calls);
     }
     Ok(message)
+}
+
+pub(in crate::models) fn usage(record: &Value) -> Value {
+    json!({"input_tokens":record["prompt_eval_count"],"output_tokens":record["eval_count"]})
 }

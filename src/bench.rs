@@ -8,6 +8,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -19,10 +20,9 @@ use tokio_util::sync::CancellationToken;
 
 use thiserror::Error;
 
-use crate::control::{
-    Action, ControlError, ControlHandle, Envelope, ResultMsg, SessionState, Update,
-};
+use crate::control::{Action, Envelope, GrantOwner, SessionState, Update};
 use crate::desktop::{CaptureRequest, DesktopBackend, DesktopError, NormPoint, Observation};
+use crate::host::{Assessment, Host, HostError, IpcHost, LocalHost, SubmissionOutcome};
 use crate::models::{
     Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelError, Motor, MotorEvent,
     MotorGoal, MotorStatus, OsPredicate, Target, Verdict, Verify,
@@ -45,7 +45,7 @@ pub enum BenchError {
     #[error(transparent)]
     Model(#[from] ModelError),
     #[error(transparent)]
-    Control(#[from] ControlError),
+    Host(#[from] HostError),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -223,6 +223,10 @@ fn write_reports(output: &Path, samples: &[Sample]) -> Result<(), BenchError> {
 
 fn context() -> Ctx {
     Ctx {
+        budget: None,
+        execution_mode: Default::default(),
+        command_origin: None,
+        memory: Default::default(),
         session_id: uuid::Uuid::new_v4().to_string(),
         generation_id: 1,
         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
@@ -232,6 +236,7 @@ fn context() -> Ctx {
 
 fn focus_check(before: &Observation, after: &Observation) -> Check {
     Check {
+        target_roi: None,
         before: before.clone(),
         after: after.clone(),
         expected_effect: "Did the focused window change?".into(),
@@ -476,11 +481,41 @@ async fn measure_vla(samples: &mut Vec<Sample>, motor: &dyn Motor, frames: Input
     let goal = MotorGoal::Move {
         query: Target::Query("Move to the middle of the screen".into()),
     };
+    // A motor may consume several more frames before returning a burst.
+    // Keep only the timestamps, keyed by the burst's source observation.
+    let captures = Arc::new(Mutex::new(BTreeMap::new()));
+    let incoming = Arc::clone(&captures);
+    let frames = frames
+        .inspect(move |frame| {
+            incoming
+                .lock()
+                .unwrap()
+                .insert(frame.observation_id, frame.captured_at);
+        })
+        .boxed();
     let (result, elapsed, trace) = model_call(async |ctx| {
         let mut output = motor.run(ctx, goal, frames);
         while let Some(event) = output.next().await {
             match event? {
-                MotorEvent::Samples { .. } => {}
+                MotorEvent::Samples {
+                    observation_id,
+                    timed_pointer_states,
+                } => {
+                    let ready = tokio::time::Instant::now();
+                    let captured = captures.lock().unwrap().get(&observation_id).copied();
+                    if let Some(captured) = captured {
+                        let age_ms = ms(ready.duration_since(captured));
+                        telemetry::record(|trace| {
+                            trace.vla_frame_age_ms.push(age_ms);
+                            if let Some(first) = timed_pointer_states.first() {
+                                // Negative lag means the actuator still has time to wait.
+                                trace
+                                    .vla_first_row_ready_lag_ms
+                                    .push(age_ms - ms(first.offset));
+                            }
+                        });
+                    }
+                }
                 MotorEvent::Finished {
                     status: MotorStatus::Cancelled,
                 } => return Err(ModelError::Cancelled),
@@ -531,6 +566,13 @@ async fn measure_vla(samples: &mut Vec<Sample>, motor: &dyn Motor, frames: Input
         Err(err) => Sample::error("vla_session", err, elapsed),
     };
     session.profile = profile;
+    let mean = |values: &[f64]| {
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
+    session.details["mean_frame_age_ms"] = json!(mean(&trace.vla_frame_age_ms));
+    session.details["max_frame_age_ms"] =
+        json!(trace.vla_frame_age_ms.iter().copied().reduce(f64::max));
+    session.details["mean_first_row_ready_lag_ms"] = json!(mean(&trace.vla_first_row_ready_lag_ms));
     samples.push(session);
 }
 
@@ -572,17 +614,45 @@ fn gui_tasks() -> impl Iterator<Item = (&'static str, Action)> {
     })
 }
 
+/// The desktop supplies independent pointer evidence. Only the Host can
+/// publish an action frame and admit an OS-GUI-20 proposal.
+pub enum BenchSession<'a> {
+    Observe(CaptureRequest),
+    Local(&'a LocalHost),
+    Attached(&'a IpcHost, CaptureRequest),
+}
+
+impl BenchSession<'_> {
+    async fn capture(&self, desktop: &dyn DesktopBackend) -> Result<Observation, BenchError> {
+        match self {
+            Self::Local(host) => Ok(host.capture(CaptureRequest::default(), None).await?),
+            Self::Observe(request) | Self::Attached(_, request) => {
+                Ok(desktop.observe(request.clone()).await?)
+            }
+        }
+    }
+}
+
 async fn gui_task(
-    control: &ControlHandle,
+    host: &dyn Host,
+    desktop: &dyn DesktopBackend,
+    session: &BenchSession<'_>,
     generation: u64,
     action: Action,
-) -> Result<(u64, bool), ControlError> {
-    let before = control.observe(CaptureRequest::default()).await?;
-    let status = control.status().await?;
+) -> Result<(u64, bool, Duration), BenchError> {
+    let request = match session {
+        BenchSession::Attached(_, request) => request.clone(),
+        _ => CaptureRequest::default(),
+    };
+    let before = host.observe(request, None).await?;
+    let status = host.status().await?;
     if status.generation_id != generation
-        || !matches!(status.state, SessionState::Ready | SessionState::Running)
+        || !matches!(
+            status.state,
+            SessionState::Ready | SessionState::Listening | SessionState::Running
+        )
     {
-        return Err(ControlError::Blocked(status.state));
+        return Err(HostError::Blocked(status.state).into());
     }
     let envelope = Envelope {
         session_id: status.session_id,
@@ -598,47 +668,64 @@ async fn gui_task(
         } => Some(*p),
         _ => None,
     };
-    let result = control.submit(envelope, Update::Ready(action)).await?;
+    let submitted = Instant::now();
+    let result = host
+        .submit(Some(GrantOwner::Cli), envelope, Update::Ready(action))
+        .await?;
+    let command_elapsed = submitted.elapsed();
     let executed = matches!(
         result,
-        ResultMsg::Executed { .. }
-            | ResultMsg::Verified(crate::control::Evidence {
-                verdict: Verdict::Confirmed { .. },
-                ..
-            })
+        SubmissionOutcome::Applied {
+            verification: Assessment::NotRequested
+                | Assessment::Evidence(Verdict::Confirmed { .. }),
+            ..
+        }
     );
     let passed = if !executed {
         false
     } else if let Some(target) = target {
-        let after = control.observe(CaptureRequest::default()).await?;
+        let after = session.capture(desktop).await?;
         after.bounds == before.bounds
             && after
                 .pointer
                 .is_some_and(|p| pixel_error(&after, p.point, target) <= 1.)
     } else {
-        let after = control.status().await?;
+        let after = host.status().await?;
         after.generation_id == generation && after.scene_revision > status.scene_revision
     };
-    Ok((before.observation_id, passed))
+    Ok((before.observation_id, passed, command_elapsed))
 }
 
-async fn measure_gui(samples: &mut Vec<Sample>, control: &ControlHandle) {
-    let mut generation = control.status().await.map(|s| s.generation_id).ok();
+async fn measure_gui(
+    samples: &mut Vec<Sample>,
+    desktop: &dyn DesktopBackend,
+    session: &BenchSession<'_>,
+) -> Result<(), BenchError> {
+    let host: &dyn Host = match session {
+        BenchSession::Local(host) => *host,
+        BenchSession::Attached(host, _) => *host,
+        BenchSession::Observe(_) => {
+            samples.push(Sample::skipped("os_gui_20", "No control session"));
+            return Ok(());
+        }
+    };
+    let mut generation = Some(host.status().await?.generation_id);
     for (index, (name, action)) in gui_tasks().enumerate() {
         let mut sample = if let Some(id) = generation {
             let start = Instant::now();
-            let result = gui_task(control, id, action).await;
+            let result = gui_task(host, desktop, session, id, action).await;
             let mut result_sample = Sample::timed("os_gui_20", start.elapsed());
             match result {
-                Ok((obs, passed)) => {
+                Ok((obs, passed, command_elapsed)) => {
                     result_sample.observation_id = Some(obs);
+                    result_sample.details["command_to_completion_ms"] = json!(ms(command_elapsed));
                     if !passed {
                         result_sample.status = Status::Failed;
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     result_sample.status = Status::Failed;
-                    result_sample.details = json!({"reason": "Control session interrupted"});
+                    result_sample.details = json!({"reason": e.to_string()});
                     generation = None;
                 }
             }
@@ -650,6 +737,7 @@ async fn measure_gui(samples: &mut Vec<Sample>, control: &ControlHandle) {
         sample.details["task"] = json!(name);
         samples.push(sample);
     }
+    Ok(())
 }
 
 // Start inference on the first observation. Keep only the four reference
@@ -657,7 +745,7 @@ async fn measure_gui(samples: &mut Vec<Sample>, control: &ControlHandle) {
 async fn capture(
     samples: &mut Vec<Sample>,
     desktop: &dyn DesktopBackend,
-    control: Option<&ControlHandle>,
+    session: &BenchSession<'_>,
     tx: Option<mpsc::Sender<Observation>>,
 ) -> Result<Vec<Observation>, BenchError> {
     let mut references = Vec::with_capacity(4);
@@ -665,10 +753,7 @@ async fn capture(
     for _ in 0..20 {
         let start = Instant::now();
         // Only the owner coordinates HUD exclusion when a GUI session is active.
-        let frame = match control {
-            Some(owner) => owner.observe(CaptureRequest::default()).await?,
-            None => desktop.observe(CaptureRequest::default()).await?,
-        };
+        let frame = session.capture(desktop).await?;
         let mut sample = Sample::timed("capture", start.elapsed());
         sample.observation_id = Some(frame.observation_id);
         sample.details = json!({"width":frame.frame.width(),"height":frame.frame.height()});
@@ -689,25 +774,26 @@ async fn capture(
     Ok(references)
 }
 
-/// A control handle opts into the local OS-GUI-20 script, which moves the
+/// A host opts into the OS-GUI-20 script, which moves the
 /// pointer and changes the HUD. Offline measurements never apply input.
 pub async fn run_benchmarks(
     output: &Path,
     desktop: &dyn DesktopBackend,
     models: &ModelBundle,
-    control: Option<&ControlHandle>,
+    session: Option<BenchSession<'_>>,
 ) -> Result<(), BenchError> {
-    run_benchmarks_with(output, desktop, models, control, BenchOptions::default()).await
+    run_benchmarks_with(output, desktop, models, session, BenchOptions::default()).await
 }
 
 pub async fn run_benchmarks_with(
     output: &Path,
     desktop: &dyn DesktopBackend,
     models: &ModelBundle,
-    control: Option<&ControlHandle>,
+    session: Option<BenchSession<'_>>,
     options: BenchOptions<'_>,
 ) -> Result<(), BenchError> {
     options.validate()?;
+    let session = session.unwrap_or_else(|| BenchSession::Observe(CaptureRequest::default()));
     fs::create_dir_all(output)?;
     let mut samples = Vec::new();
     let frames = if models.capabilities.continuous_motor {
@@ -715,7 +801,7 @@ pub async fn run_benchmarks_with(
         let mut vla = Vec::new();
         let input = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
         let (frames, ()) = tokio::join!(
-            capture(&mut samples, desktop, control, Some(tx)),
+            capture(&mut samples, desktop, &session, Some(tx)),
             measure_vla(&mut vla, &*models.motor, input)
         );
         samples.extend(vla);
@@ -726,7 +812,7 @@ pub async fn run_benchmarks_with(
             "Continuous motor not selected",
         ));
         samples.push(Sample::skipped("vla_step", "Continuous motor not selected"));
-        capture(&mut samples, desktop, control, None).await?
+        capture(&mut samples, desktop, &session, None).await?
     };
     if models.capabilities.visual_verification {
         for pair in frames.windows(2).take(3) {
@@ -759,11 +845,7 @@ pub async fn run_benchmarks_with(
         }
     }
     samples.push(brain_ttft(&*models.brain).await);
-    if let Some(control) = control {
-        measure_gui(&mut samples, control).await;
-    } else {
-        samples.push(Sample::skipped("os_gui_20", "No control session"));
-    }
+    measure_gui(&mut samples, desktop, &session).await?;
     write_reports(output, &samples)
 }
 
@@ -774,6 +856,57 @@ mod live;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{Output, TimedPointerState};
+
+    #[tokio::test(start_paused = true)]
+    async fn vla_preserves_signed_ready_lag_for_each_source_frame() {
+        struct MotorWithLookahead;
+
+        impl Motor for MotorWithLookahead {
+            fn run(
+                &self,
+                _: Ctx,
+                _: MotorGoal,
+                mut frames: Input<Observation>,
+            ) -> Output<MotorEvent> {
+                stream::once(async move {
+                    let first = frames.next().await.unwrap();
+                    let second = frames.next().await.unwrap();
+                    stream::iter([
+                        Ok(MotorEvent::Samples {
+                            observation_id: first.observation_id,
+                            timed_pointer_states: vec![TimedPointerState {
+                                offset: Duration::from_millis(50),
+                                state: first.pointer.unwrap(),
+                            }],
+                        }),
+                        Ok(MotorEvent::Samples {
+                            observation_id: second.observation_id,
+                            timed_pointer_states: vec![],
+                        }),
+                        Ok(MotorEvent::Finished {
+                            status: MotorStatus::Completed,
+                        }),
+                    ])
+                })
+                .flatten()
+                .boxed()
+            }
+        }
+
+        let desktop = crate::desktop::FakeDesktop::new();
+        let first = desktop.observe(CaptureRequest::default()).await.unwrap();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let second = desktop.observe(CaptureRequest::default()).await.unwrap();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let frames = stream::iter([first, second]).boxed();
+        let mut samples = Vec::new();
+        measure_vla(&mut samples, &MotorWithLookahead, frames).await;
+        let session = samples.iter().find(|s| s.metric == "vla_session").unwrap();
+        assert_eq!(session.details["mean_frame_age_ms"], 20.);
+        assert_eq!(session.details["max_frame_age_ms"], 30.);
+        assert_eq!(session.details["mean_first_row_ready_lag_ms"], -20.);
+    }
 
     #[test]
     fn os_gui_20_contains_five_observe_move_annotate_and_clear_sequences() {
