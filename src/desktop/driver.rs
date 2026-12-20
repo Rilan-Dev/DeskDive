@@ -669,11 +669,11 @@ impl<D: Driver> Action<'_, D> {
                 for i in 1..=*count {
                     self.wait_until(next_press).await?;
                     self.resolve_current(id)?;
+                    // Calm pacing verifies the pointer landed on the target, but some
+                    // backends (native Wayland) cannot report pointer position at all.
+                    // Skip the check there instead of cancelling every click.
                     if self.pacing == ActionPacing::Calm
-                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
-                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
-                                < 3.0
-                        })
+                        && pointer_off_target(self.driver.pointer()?, target)
                     {
                         return Err(DesktopError::Cancelled);
                     }
@@ -1000,6 +1000,12 @@ impl<D: Driver> DesktopBackend for D {
     }
 }
 
+fn pointer_off_target(pointer: Option<(i32, i32, bool, bool)>, target: (i32, i32)) -> bool {
+    pointer.is_some_and(|(x, y, ..)| {
+        f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1))) >= 3.0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,6 +1064,19 @@ mod tests {
             driver.check_app_exclusion(source, &["private".into()]),
             CheckResult::Unavailable
         );
+    }
+
+    #[test]
+    fn calm_pointer_check_skips_backends_without_pointer_position() {
+        assert!(!pointer_off_target(None, (100, 100)));
+        assert!(!pointer_off_target(
+            Some((100, 100, false, false)),
+            (100, 100)
+        ));
+        assert!(pointer_off_target(
+            Some((110, 100, false, false)),
+            (100, 100)
+        ));
     }
 
     #[derive(Clone, Default)]
