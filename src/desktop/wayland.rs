@@ -84,13 +84,33 @@ impl CaptureTool {
     /// ScreenShot2 D-Bus interface directly, then the portal or Spectacle.
     /// GNOME uses the portal. wlroots compositors use grim.
     pub fn detect() -> Self {
-        Self::detect_from(
-            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
-            std::env::var("DESKTOP_SESSION").ok().as_deref(),
-            std::env::var("KDE_FULL_SESSION").ok().as_deref(),
-            std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
-            std::env::var("SWAYSOCK").ok().as_deref(),
-        )
+        let current = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let session = std::env::var("DESKTOP_SESSION").ok();
+        let kde = std::env::var("KDE_FULL_SESSION").ok();
+        let hyprland = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+        let sway = std::env::var("SWAYSOCK").ok();
+        let detected = Self::detect_from(
+            current.as_deref(),
+            session.as_deref(),
+            kde.as_deref(),
+            hyprland.as_deref(),
+            sway.as_deref(),
+        );
+        // A stripped environment (a tmux/agent session started without
+        // XDG_CURRENT_DESKTOP) must not fall through to grim, which cannot
+        // capture on GNOME. When a session bus is present the portal is the
+        // generic Wayland path; without one the portal is unreachable, so the
+        // detected default stands.
+        let known = [&current, &session, &kde, &hyprland, &sway]
+            .into_iter()
+            .any(|value| value.as_deref().is_some_and(|text| !text.trim().is_empty()));
+        let bus =
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|value| !value.trim().is_empty());
+        if known || !bus {
+            detected
+        } else {
+            Self::Portal
+        }
     }
 
     fn detect_from(
