@@ -310,3 +310,24 @@ fn companion_pass_through_ignores_painted_halo_margin_and_maps_interactive_point
         None
     );
 }
+
+#[test]
+fn unknown_focus_reports_which_ax_evidence_was_missing() {
+    use protected::{ProtectedEntryReason::*, entry_block_message};
+    let prefix = "Text entry blocked (UnknownFocus)";
+    for (element, role, attribute) in [
+        (false, None, "AXFocusedUIElement"),
+        (true, None, "AXRole"),
+        (true, Some(""), "AXRole"),
+        (true, Some("AXTextField"), "AXSubrole"),
+    ] {
+        let message = entry_block_message(UnknownFocus, element, role);
+        assert!(message.starts_with(prefix));
+        assert!(message.contains(attribute));
+        assert!(message.contains("manually"));
+    }
+    for reason in [SecureInput, SecureField, Untrusted] {
+        let expected = format!("Text entry blocked ({reason:?})");
+        assert_eq!(entry_block_message(reason, false, None), expected);
+    }
+}

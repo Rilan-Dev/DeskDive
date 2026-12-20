@@ -276,7 +276,13 @@ fn check_protected_entry() -> Result<(), DesktopError> {
             .map(|s| s.as_deref())
             .map_err(|_| UnknownFocus),
     )
-    .map_err(|reason| DesktopError::Unavailable(format!("Text entry blocked ({reason:?})")))
+    .map_err(|reason| {
+        DesktopError::Unavailable(protected::entry_block_message(
+            reason,
+            focused.is_some(),
+            role.as_deref(),
+        ))
+    })
 }
 
 fn source() -> Result<CGEventSource, DesktopError> {

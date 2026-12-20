@@ -39,6 +39,28 @@ pub fn evaluate_protected_entry(
     Ok(())
 }
 
+pub fn entry_block_message(
+    reason: ProtectedEntryReason,
+    has_element: bool,
+    role: Option<&str>,
+) -> String {
+    let prefix = format!("Text entry blocked ({reason:?})");
+    if reason != ProtectedEntryReason::UnknownFocus {
+        return prefix;
+    }
+    // Report only the failed check, never the focused element's contents.
+    let attribute = if !has_element {
+        "AXFocusedUIElement"
+    } else if role.is_none_or(str::is_empty) {
+        "AXRole"
+    } else {
+        "AXSubrole"
+    };
+    format!(
+        "{prefix}: macOS could not verify {attribute}. Check the target field and enter text manually."
+    )
+}
+
 pub fn is_protected_key_down(key: &str, cmd_held: bool) -> bool {
     if cmd_held {
         return key.eq_ignore_ascii_case("v");
