@@ -51,7 +51,7 @@ In `v0.3`, a single interactive loop mixed display calls, model turns, overlays,
 2. **Resident daemon and local IPC (`src/daemon/`, `src/host/`)**
    A single background process owns active desktop sessions under an exclusive lock (`DesktopClaim`). Local IPC runs over a `0700` Unix domain socket (falling back cleanly to `$XDG_RUNTIME_DIR` or `/tmp/deskdive-<uid>-<hash>` when `$HOME` exceeds `SUN_LEN`) or a current-SID-restricted Windows Named Pipe. Local ACP agent jobs (`src/daemon/acp.rs`, `src/daemon/uplink.rs`) run through this same layer so permission prompts reach the native desktop card.
 3. **Single-writer control and safety gate (`src/control/`)**
-   `Owner`, `Authority`, `Gate`, and `Motion` enforce execution modes (`standard`, `confirm_all`, `dry_run`), physical input takeover pause, instant stop, repeat guards, and the `Calm` `300 ms` pre-click guard. External MCP calls and synthetic inputs cannot approve `Confirm` or ACP permission cards.
+   `Owner`, `Authority`, `Gate`, and `Motion` enforce [execution modes](configuration.md#execution-modes-pacing-and-hud-settings) (`standard`, `step_confirm`, `dry_run`, `guide`), physical input takeover pause, instant stop, repeat guards, and the `Calm` `300 ms` pre-click guard. External MCP calls and synthetic inputs cannot approve `Confirm` or ACP permission cards.
 4. **Five-role inference router (`src/models/`, `src/config/`)**
    `Catalog` resolves provider definitions and role bindings from `deskdive.toml` (`version = 1`) into a unified `RoutePlan` across bounded HTTP and realtime WebSocket exchanges (`src/models/exchange/`). Generic endpoints never silently substitute stale default model IDs.
 5. **Four unified desktop backends (`src/desktop/`)**

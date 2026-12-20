@@ -74,15 +74,20 @@ Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you exp
 
 ## Execution modes, pacing, and HUD settings
 
-Under `[control]`:
-- `execution_mode`:
-  - `"standard"` (default): runs routine actions directly and pauses risky actions at the local `Confirm` card.
-  - `"confirm_all"`: asks for local confirmation before every action.
-  - `"dry_run"`: plans and reports actions without touching the desktop (`executed = false`).
-- `pacing`:
-  - `"quick"`: minimal pause before clicking.
-  - `"standard"` (default): balanced human-readable motion.
-  - `"calm"`: adds a `300 ms` pre-click guard; any user pointer movement past the guard threshold (`3 px` observed on 2x macOS M4) cancels the click cleanly.
+Under `[control]`, choose one execution mode and one pacing setting. Both default to `"standard"`.
+
+| Execution mode in TOML | Setup wizard | Behavior |
+| --- | --- | --- |
+| `execution_mode = "standard"` | Standard | Runs routine actions directly and asks for local confirmation before risky steps. |
+| `execution_mode = "step_confirm"` | Confirm each step | Requires local confirmation before each desktop action. Observation and annotation do not require confirmation. |
+| `execution_mode = "dry_run"` | Dry run | Previews planned actions without executing them (`executed = false`). |
+| `execution_mode = "guide"` | Guide | Allows observation and on-screen annotations while blocking desktop input. |
+
+| Pacing in TOML | Setup wizard | Behavior |
+| --- | --- | --- |
+| `pacing = "calm"` | Calm | Slows pointer movement and waits 300 ms before clicking. The click is cancelled if the pointer is at least 3 pixels from the target. |
+| `pacing = "standard"` | Standard | Uses the default pointer speed and pre-click pause. |
+| `pacing = "fast"` | Fast | Speeds up pointer movement and shortens the pre-click pause. |
 
 Under `[ui]`:
 - `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`
