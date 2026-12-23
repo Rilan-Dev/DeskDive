@@ -1854,3 +1854,62 @@ async fn paused_hud_uses_the_review_reason_in_each_locale_and_clears_on_resume()
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn turkish_hud_panel_confirm_and_stop_overlays_render_cleanly() {
+    let tr = Locale::from_tag("tr").expect("Turkish locale tag 'tr' must be supported");
+
+    // Confirm / Deny / Stop overlay card under Turkish locale at multiple display scales.
+    for scale in [1., 1.5, 2.] {
+        let hud = FakeOverlay::with_options(HudOptions {
+            scale: Some(scale),
+            locale: tr,
+            ..Default::default()
+        });
+        let scene = companion_scene(PillState::Running);
+        let card = TrustedPresentation::AgentPermission {
+            presentation_id: 9,
+            uplink_name: "codex".into(),
+            request: deskdive::daemon::AgentPermissionRequest {
+                job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
+                request_id: "tr-perm".into(),
+                title: "Değişiklikleri kaydet".into(),
+                allow_once: Some("once".into()),
+                reject_once: None,
+            },
+        };
+        hud.present_trusted(scene, HudContext::default(), card)
+            .await
+            .unwrap();
+        let layout = hud.render().unwrap().unwrap().layout;
+        let allow = layout.confirm.unwrap();
+        let deny = layout.cancel.unwrap();
+        let stop = layout.stop.unwrap();
+        assert!(
+            deny.x + deny.width as i32 <= allow.x || deny.y + deny.height as i32 <= allow.y,
+            "confirm/cancel overlap at scale {scale}"
+        );
+        for b in [allow, deny, stop] {
+            assert!(b.x >= 0 && b.x + b.width as i32 <= layout.bounds.width as i32);
+            assert!(b.y >= 0 && b.y + b.height as i32 <= layout.bounds.height as i32);
+        }
+    }
+
+    // Quick panel popover & paused state under Turkish locale.
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut model = panel::QuickPanel::default();
+    model.settings.locale = tr;
+    let scene = companion_scene(PillState::Paused);
+    let anchor = Rect {
+        x: 600,
+        y: 18,
+        width: 240,
+        height: 44,
+    };
+    let view = panel::render(&model, tr, anchor, scene.bounds, 1., &mut fonts).unwrap();
+    assert!(view.bounds.width > 0 && view.bounds.height > 0);
+    assert!(
+        view.targets()
+            .any(|(_, t)| *t == panel::PanelTarget::Language)
+    );
+}

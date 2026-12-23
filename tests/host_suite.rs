@@ -159,6 +159,7 @@ async fn ipc_status_limits_only_legacy_replies_to_six_locales() {
         (Locale::PtBr, "pt-BR"),
         (Locale::Ru, "en"),
         (Locale::De, "en"),
+        (Locale::Tr, "en"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
