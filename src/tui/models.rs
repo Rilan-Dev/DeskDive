@@ -435,9 +435,30 @@ impl ProviderForm {
         }
         Ok(())
     }
-    pub fn paste(&mut self, text: &str) {
-        if let Input::Edit(editor) = &mut self.input {
-            editor.insert(text);
+    fn editable(field: K) -> bool {
+        matches!(
+            field,
+            K::ModelsName
+                | K::ModelsEndpoint
+                | K::ModelsModelId
+                | K::ModelsWorkspace
+                | TIMEOUT
+                | K::ModelsApiKey
+        )
+    }
+    pub fn paste(&mut self, text: &str) -> bool {
+        let editable = Self::editable(self.fields()[self.selected]);
+        match &mut self.input {
+            Input::Edit(editor) => editor.paste(text),
+            Input::Browse if editable => {
+                let mut editor = Editor::default();
+                if editor.paste(text) {
+                    self.input = Input::Edit(editor);
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
     }
     pub fn writing(&self) -> bool {
@@ -713,18 +734,47 @@ const ACTIONS: [Hint; 6] = [
     ("a", K::ModelsAdd),
 ];
 impl Models {
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) -> bool {
         match &mut self.view {
             View::Form(form) => form.paste(text),
             View::Binding {
-                input: Input::Edit(editor),
+                choices,
+                selected,
+                input,
+                field,
                 ..
+            } => match input {
+                Input::Edit(editor) => editor.paste(text),
+                Input::Browse if *field == 1 && builtin(&choices[*selected]).is_none() => {
+                    let mut editor = Editor::default();
+                    if editor.paste(text) {
+                        *input = Input::Edit(editor);
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            },
+            View::Key {
+                selected,
+                editor,
+                confirm,
+                ..
+            } => {
+                if let Some(editor) = editor {
+                    editor.paste(text)
+                } else if !*confirm && *selected == 0 {
+                    let mut draft = Editor::default();
+                    if draft.paste(text) {
+                        *editor = Some(draft);
+                        return true;
+                    }
+                    false
+                } else {
+                    false
+                }
             }
-            | View::Key {
-                editor: Some(editor),
-                ..
-            } => editor.insert(text),
-            _ => {}
+            _ => false,
         }
     }
     pub fn root(&self) -> bool {

@@ -143,11 +143,12 @@ impl Wizard {
         form.refresh_source(&self.store, &AppConfig::default());
         self.form = Some(form)
     }
-    pub(super) fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) {
         if self.step == Step::Model
             && let Some(form) = &mut self.form
+            && form.paste(text)
         {
-            form.paste(text)
+            self.notice = None;
         }
     }
     pub fn handle(&mut self, key: KeyCode) -> WizardAction {

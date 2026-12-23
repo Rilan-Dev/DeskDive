@@ -1538,3 +1538,128 @@ api_key_env = "DEEPSEEK_API_KEY"
     assert!(!model_row.contains("deepseek-chat"), "{model_row}");
     assert!(!model_row.contains("gpt-4o-mini"), "{model_row}");
 }
+
+#[test]
+fn provider_form_and_key_view_accept_pasted_api_keys_with_line_endings_and_from_browse() {
+    let openai_idx = PROVIDER_KINDS
+        .iter()
+        .position(|k| *k == "openai-responses")
+        .unwrap();
+    let (root, path, mut app) = fixture("");
+    let store = EnvFileStore::new(root.path().join("env"));
+    let assert_masked = |text: &str, secret: &str| {
+        assert!(text.contains("••••") || text.contains("****"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    };
+
+    keys(&mut app, &[Char('2'), Enter]);
+    for _ in 0..openai_idx {
+        app.handle(Down);
+    }
+    keys(&mut app, &[Enter, Down, Down, Down]);
+    // Paste Model ID directly from browse focus with a trailing macOS CR, then apply.
+    app.paste("gpt-6-luna\r");
+    assert!(draw(&app, 80, 24).contains("gpt-6-luna_"));
+    keys(&mut app, &[Enter, Down, Down]);
+
+    // Paste API key from browse focus with trailing CRLF; Esc discards cleanly.
+    let browse_secret = "test-pasted-browse-token";
+    app.paste(&format!("{browse_secret}\r\n"));
+    assert_masked(&draw(&app, 80, 24), browse_secret);
+    keys(&mut app, &[Esc]);
+    assert!(draw(&app, 80, 24).contains("Missing"));
+
+    // Edit mode rejects multi-line/control pastes and accepts single-line pastes with line endings.
+    let edit_secret = "test-pasted-edit-token";
+    keys(&mut app, &[Enter]);
+    app.paste("line1\nline2");
+    app.paste("bad\x1b[31m");
+    app.paste(&format!("\n{edit_secret}\r\n"));
+    assert_masked(&draw(&app, 80, 24), edit_secret);
+    keys(&mut app, &[Enter]);
+    assert_eq!(app.notice, None);
+
+    // Non-text rows (Save) ignore paste cleanly.
+    keys(&mut app, &[End]);
+    app.paste("ignored-on-save");
+    keys(&mut app, &[Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+
+    let cfg = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        cfg.providers["openai-responses"].model.as_deref(),
+        Some("gpt-6-luna")
+    );
+    assert_eq!(
+        store.lookup("OPENAI_API_KEY").unwrap().unwrap().expose(),
+        edit_secret
+    );
+    assert!(!fs::read_to_string(&path).unwrap().contains(edit_secret));
+
+    // Models -> k (View::Key) accepts paste directly from browse focus with trailing CR.
+    keys(&mut app, &[Esc, Char('k')]);
+    let rotated = "test-rotated-key-value";
+    app.paste(&format!("{rotated}\r"));
+    assert_masked(&draw(&app, 80, 24), rotated);
+    keys(&mut app, &[Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    assert_eq!(
+        store.lookup("OPENAI_API_KEY").unwrap().unwrap().expose(),
+        rotated
+    );
+}
+
+#[test]
+fn wizard_accepts_pasted_api_key_in_edit_and_browse_modes() {
+    for (press_enter_first, raw_paste, expected) in [
+        (false, "test-wizard-cr-key\r", "test-wizard-cr-key"),
+        (true, "\ntest-wizard-crlf-key\r\n", "test-wizard-crlf-key"),
+        (true, "\ttest-wizard-tab-key\t\n", "test-wizard-tab-key"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deskdive.toml");
+        let store = EnvFileStore::new(dir.path().join("env"));
+        let mut w = Wizard::new(dir.path());
+        w.locale = Locale::En;
+        w.display = Display::default();
+        w.presets = vec![Preset::OpenAI];
+
+        for k in [Enter, Enter, Home, Down, Down, Down, Enter] {
+            assert_eq!(w.handle(k), WizardAction::Continue);
+        }
+        for c in "gpt-6-luna".chars() {
+            assert_eq!(w.handle(Char(c)), WizardAction::Continue);
+        }
+        for k in [Enter, Down] {
+            assert_eq!(w.handle(k), WizardAction::Continue);
+        }
+        if press_enter_first {
+            assert_eq!(w.handle(Enter), WizardAction::Continue);
+        }
+        w.paste("first\nsecond");
+        w.paste("bad\x1b[31m");
+        w.paste(raw_paste);
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| w.render(f, "")).unwrap();
+        let rendered = screen(&term);
+        assert!(rendered.contains("••••") || rendered.contains("****"));
+        assert!(!rendered.contains(expected));
+
+        for k in [Enter, End, Enter] {
+            assert_eq!(w.handle(k), WizardAction::Continue);
+        }
+        assert_eq!(w.step, Step::Mode);
+        assert_eq!(w.handle(Enter), WizardAction::Save);
+        let cfg = w.save(&path, &store).unwrap();
+        assert_eq!(
+            cfg.providers["openai-responses"].model.as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(
+            store.lookup("OPENAI_API_KEY").unwrap().unwrap().expose(),
+            expected
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains(expected));
+    }
+}

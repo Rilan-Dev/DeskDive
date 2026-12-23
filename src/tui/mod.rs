@@ -275,6 +275,13 @@ impl Editor {
             .find(|&i| i >= self.cursor)
             .unwrap_or(self.value.len());
     }
+    fn paste(&mut self, text: &str) -> bool {
+        let Some(cleaned) = single_line_paste(text) else {
+            return false;
+        };
+        self.insert(cleaned);
+        true
+    }
     fn key(&mut self, key: KeyCode) {
         let left = self.value[..self.cursor]
             .grapheme_indices(true)
@@ -322,6 +329,22 @@ impl Editor {
         }
         format!("{}_{}", &before[start..], prefix(&after, remaining))
     }
+}
+fn single_line_paste(text: &str) -> Option<&str> {
+    let cleaned = if text.contains(['\r', '\n']) {
+        let mut lines = text
+            .split(['\r', '\n'])
+            .filter(|line| !line.trim().is_empty());
+        let line = lines.next()?;
+        if lines.next().is_some() {
+            return None;
+        }
+        line
+    } else {
+        text
+    };
+    let cleaned = cleaned.trim_matches('\t');
+    (!cleaned.is_empty() && !cleaned.contains(char::is_control)).then_some(cleaned)
 }
 fn prefix(s: &str, mut width: usize) -> &str {
     for (i, g) in s.grapheme_indices(true) {
