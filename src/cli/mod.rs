@@ -147,6 +147,9 @@ pub enum Command {
         /// Trace redacted model events to stderr in a standalone session.
         #[arg(long, conflicts_with = "json")]
         dev: bool,
+        /// Echo speech transcripts and ignored utterances to stderr in a standalone session.
+        #[arg(long, conflicts_with = "json")]
+        transcript: bool,
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,

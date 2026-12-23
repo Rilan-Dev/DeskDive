@@ -1,13 +1,15 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use deskdive::{
-    control::{CommandOutcome, ControlError, ControlHandle, SessionEvent, SessionState},
+    control::{
+        CommandOutcome, ControlError, ControlHandle, SessionEvent, SessionState, TranscriptEvent,
+    },
     daemon::IpcRequest,
     host::{Host, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
     ui_copy::HINT_DOUBLE_ESC,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use super::Error;
 
@@ -41,12 +43,70 @@ fn show(state: SessionState, cause: Option<deskdive::control::PauseCause>, local
     eprintln!("{}", I18nCatalog::new(locale).text(key));
 }
 
+fn sanitize_transcript(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_transcript(event: &TranscriptEvent, last_draft: &mut Option<String>) -> Option<String> {
+    match event {
+        TranscriptEvent::Partial(text) => {
+            let clean = sanitize_transcript(text);
+            if clean.is_empty() || last_draft.as_deref() == Some(clean.as_str()) {
+                return None;
+            }
+            *last_draft = Some(clean.clone());
+            Some(format!("[transcript] draft: {clean}"))
+        }
+        TranscriptEvent::Final(text) => {
+            *last_draft = None;
+            let clean = sanitize_transcript(text);
+            (!clean.is_empty()).then(|| format!("[transcript] final: {clean}"))
+        }
+        TranscriptEvent::Ignored { text, reason } => {
+            *last_draft = None;
+            let clean = sanitize_transcript(text);
+            (!clean.is_empty())
+                .then(|| format!("[transcript] ignored ({}): {clean}", reason.label()))
+        }
+    }
+}
+
+async fn next_transcript(
+    rx: &mut Option<broadcast::Receiver<TranscriptEvent>>,
+) -> Option<TranscriptEvent> {
+    let channel = rx.as_mut()?;
+    loop {
+        match channel.recv().await {
+            Ok(event) => return Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                *rx = None;
+                return None;
+            }
+        }
+    }
+}
+
 pub async fn run(
     control: &ControlHandle,
     prompt: Option<String>,
     locale: Locale,
+    show_transcript: bool,
 ) -> Result<(), Error> {
     let mut events = control.events().await?;
+    let mut transcripts = show_transcript.then(|| control.transcripts());
+    let mut last_draft = None;
     let interactive = io::stdin().is_terminal();
     let mut lines = console()?;
     let initial = control.status().await?;
@@ -73,6 +133,7 @@ pub async fn run(
             biased;
             event = events.recv() => match event? {
                 SessionEvent::State(state) => {
+                    last_draft = None;
                     if writing {
                         println!();
                         writing = false;
@@ -110,6 +171,15 @@ pub async fn run(
                     failed = true;
                 }
             },
+            Some(transcript) = next_transcript(&mut transcripts), if transcripts.is_some() => {
+                if let Some(line) = format_transcript(&transcript, &mut last_draft) {
+                    if writing {
+                        println!();
+                        writing = false;
+                    }
+                    eprintln!("{line}");
+                }
+            }
             line = lines.recv(), if !eof => {
                 let Some(line) = line else {
                     eof = true;
@@ -224,5 +294,59 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             }
         }
         show_attached(host).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deskdive::control::{TranscriptEvent, TranscriptIgnoreReason};
+
+    use super::format_transcript;
+
+    #[test]
+    fn format_transcript_sanitizes_control_chars_and_deduplicates_drafts() {
+        let mut last_draft = None;
+        assert_eq!(
+            format_transcript(
+                &TranscriptEvent::Partial("Die\t\n\x1bopen   Notepad".into()),
+                &mut last_draft,
+            ),
+            Some("[transcript] draft: Die open Notepad".into())
+        );
+        assert_eq!(
+            format_transcript(
+                &TranscriptEvent::Partial("Die open Notepad".into()),
+                &mut last_draft,
+            ),
+            None
+        );
+        assert_eq!(
+            format_transcript(
+                &TranscriptEvent::Ignored {
+                    text: "Die open Notepad".into(),
+                    reason: TranscriptIgnoreReason::WakeWordNotMatched,
+                },
+                &mut last_draft,
+            ),
+            Some("[transcript] ignored (wake word not matched): Die open Notepad".into())
+        );
+        assert_eq!(
+            format_transcript(
+                &TranscriptEvent::Partial("Die open Notepad".into()),
+                &mut last_draft,
+            ),
+            Some("[transcript] draft: Die open Notepad".into())
+        );
+        assert_eq!(
+            format_transcript(
+                &TranscriptEvent::Final("Dive open Notepad".into()),
+                &mut last_draft,
+            ),
+            Some("[transcript] final: Dive open Notepad".into())
+        );
+        assert_eq!(
+            format_transcript(&TranscriptEvent::Final("   \n\t ".into()), &mut last_draft),
+            None
+        );
     }
 }

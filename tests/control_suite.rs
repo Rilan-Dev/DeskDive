@@ -6514,6 +6514,104 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
 }
 
 #[tokio::test]
+async fn transcript_events_report_draft_final_and_ignored_reasons_including_headless() {
+    use deskdive::{
+        control::{TranscriptEvent, TranscriptIgnoreReason::*},
+        models::{LocalDecider, SpeechEvent::*},
+        overlay::NoopOverlay,
+    };
+
+    let recorder = Recorder::listening(true);
+    let io = &recorder.io;
+    let control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["Dive".into()],
+            ..config()
+        },
+        io.clone(),
+        Arc::new(NoopOverlay::new()),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider {
+                wake_words: vec!["Dive".into()],
+            }),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let mut rx = control.transcripts();
+    let recv = async |rx: &mut tokio::sync::broadcast::Receiver<TranscriptEvent>| {
+        timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    recorder
+        .recognition
+        .push(Ok(Partial("Die open Notepad".into())));
+    assert_eq!(
+        recv(&mut rx).await,
+        TranscriptEvent::Partial("Die open Notepad".into())
+    );
+    recorder
+        .recognition
+        .push(Ok(Final("Die open Notepad".into())));
+    assert_eq!(
+        recv(&mut rx).await,
+        TranscriptEvent::Ignored {
+            text: "Die open Notepad".into(),
+            reason: WakeWordNotMatched,
+        }
+    );
+
+    recorder.recognition.push(Ok(Final("Dive".into())));
+    assert_eq!(
+        recv(&mut rx).await,
+        TranscriptEvent::Ignored {
+            text: "Dive".into(),
+            reason: EmptyCommand,
+        }
+    );
+
+    recorder.recognition.push(Ok(Final("Dive, hello".into())));
+    assert_eq!(
+        recv(&mut rx).await,
+        TranscriptEvent::Ignored {
+            text: "Dive, hello".into(),
+            reason: NotAddressed,
+        }
+    );
+    assert!(io.brains.lock().unwrap().is_empty());
+
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, open Notepad".into())));
+    assert_eq!(
+        recv(&mut rx).await,
+        TranscriptEvent::Final("Dive, open Notepad".into())
+    );
+    until_inputs(io, 2).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[0],
+        BrainInput::Text(t) if t == "open Notepad"
+    ));
+
+    recorder.recognition.push(Ok(Final("Dive, stop".into())));
+    assert_eq!(
+        recv(&mut rx).await,
+        TranscriptEvent::Final("Dive, stop".into())
+    );
+    until_state(&control, SessionState::Terminated).await;
+}
+
+#[tokio::test]
 async fn dictated_text_is_sliced_only_from_committed_asr() {
     use deskdive::models::SpeechEvent::*;
     let recorder = Recorder::listening(false);

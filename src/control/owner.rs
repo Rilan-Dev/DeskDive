@@ -105,6 +105,7 @@ impl ControlHandle {
 
 pub(super) struct Owner {
     pub(super) outcomes: broadcast::Sender<ReviewOutcome>,
+    pub(super) transcripts: broadcast::Sender<TranscriptEvent>,
     budget: Option<BudgetGuard>,
     monitor: MonitorState,
     input_use: InputUse,
@@ -208,6 +209,7 @@ impl Owner {
         });
         Self {
             outcomes: broadcast::channel(16).0,
+            transcripts: broadcast::channel(64).0,
             budget,
             monitor: MonitorState::Healthy,
             input_use: InputUse::Free,

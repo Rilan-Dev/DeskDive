@@ -438,7 +438,14 @@ fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
         }
     );
     let cli = Cli::try_parse_from(["deskdive", "run"]).unwrap();
-    assert!(matches!(cli.command, Some(Command::Run { dev: false, .. })));
+    assert!(matches!(
+        cli.command,
+        Some(Command::Run {
+            dev: false,
+            transcript: false,
+            ..
+        })
+    ));
 }
 
 #[test]

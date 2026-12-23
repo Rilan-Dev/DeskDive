@@ -65,6 +65,7 @@ pub(super) enum VoiceInput {
     Raw(Option<Result<SpeechEvent, ModelError>>),
     Decided {
         origin: ProposalOrigin,
+        raw: String,
         text: String,
         accepted: bool,
     },
@@ -1600,6 +1601,18 @@ impl Owner {
         }
     }
 
+    pub(super) fn emit_transcript(&self, event: TranscriptEvent) {
+        if self.transcripts.receiver_count() > 0 {
+            let _ = self.transcripts.send(event);
+        }
+    }
+
+    fn emit_ignored(&self, text: String, reason: TranscriptIgnoreReason) {
+        if !text.trim().is_empty() {
+            self.emit_transcript(TranscriptEvent::Ignored { text, reason });
+        }
+    }
+
     pub(super) fn partial(&mut self, text: String) {
         if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
             return;
@@ -1620,7 +1633,7 @@ impl Owner {
         let deadline = ctx.deadline;
         let decision = self.models.decider.addressability_with_context(
             ctx,
-            check_text,
+            check_text.clone(),
             mic.recent.recent_lines().to_vec(),
         );
         let cancel = token.drop_guard();
@@ -1634,6 +1647,7 @@ impl Owner {
             );
             VoiceInput::Decided {
                 origin,
+                raw: check_text,
                 text: command_text,
                 accepted,
             }
@@ -1649,17 +1663,27 @@ impl Owner {
             VoiceInput::Raw(event) => event,
             VoiceInput::Decided {
                 origin,
+                raw,
                 text,
                 accepted,
             } => {
-                if !accepted
-                    || !self.permits(&origin)
-                    || self.status.state == Reviewing
-                    || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
-                {
+                let ignored = if !accepted {
+                    Some(TranscriptIgnoreReason::NotAddressed)
+                } else if !self.permits(&origin) {
+                    Some(TranscriptIgnoreReason::StaleGeneration)
+                } else if self.status.state == Reviewing {
+                    Some(TranscriptIgnoreReason::Reviewing)
+                } else if self.voice_grant.is_none() && self.authority.current_owner().is_some() {
+                    Some(TranscriptIgnoreReason::AuthorityBusy)
+                } else {
+                    None
+                };
+                if let Some(reason) = ignored {
+                    self.emit_ignored(raw, reason);
                     return;
                 }
                 if brain::is_disabled(&self.models.brain) {
+                    self.emit_transcript(TranscriptEvent::Final(raw));
                     self.command(CommandOrigin::CommittedSpeech, text, None)
                         .await;
                     return;
@@ -1673,12 +1697,15 @@ impl Owner {
                     || self.job.is_some()
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
+                    self.emit_transcript(TranscriptEvent::Final(raw));
                     self.command(CommandOrigin::CommittedSpeech, text, None)
                         .await;
                 } else {
                     if self.acquire_voice_grant().is_err() {
+                        self.emit_ignored(raw, TranscriptIgnoreReason::AuthorityBusy);
                         return;
                     }
+                    self.emit_transcript(TranscriptEvent::Final(raw));
                     self.begin_turn();
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
@@ -1692,7 +1719,7 @@ impl Owner {
             && let Some(Ok(speech)) = &event
         {
             if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
-                match addressed(&self.config, text)
+                let interrupt = match addressed(&self.config, text)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(text)
                     .trim()
@@ -1706,18 +1733,28 @@ impl Owner {
                     | "停"
                     | "стоп"
                     | "остановись"
-                    | "экстренная остановка" => {
-                        let _ = self.interrupt(Terminated).await;
-                        return;
-                    }
+                    | "экстренная остановка" => Some(Terminated),
                     "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
-                        let _ = self.interrupt(Paused).await;
-                        return;
+                        Some(Paused)
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(next_state) = interrupt {
+                    if !text.trim().is_empty() {
+                        self.emit_transcript(if matches!(speech, SpeechEvent::Partial(_)) {
+                            TranscriptEvent::Partial(text.clone())
+                        } else {
+                            TranscriptEvent::Final(text.clone())
+                        });
+                    }
+                    let _ = self.interrupt(next_state).await;
+                    return;
                 }
             }
             if self.status.state == Reviewing {
+                if let SpeechEvent::Final(text) = speech {
+                    self.emit_ignored(text.clone(), TranscriptIgnoreReason::Reviewing);
+                }
                 self.speech.as_mut().unwrap().check = None;
                 return;
             }
@@ -1728,6 +1765,9 @@ impl Owner {
                 let mic = self.speech.as_mut().unwrap();
                 if *mic.started_in.get_or_insert(generation) != generation {
                     return;
+                }
+                if !text.trim().is_empty() {
+                    self.emit_transcript(TranscriptEvent::Partial(text.clone()));
                 }
                 let command = addressed(&self.config, &text)
                     .unwrap_or_default()
@@ -1744,13 +1784,24 @@ impl Owner {
                     .is_some_and(|generation| generation != self.status.generation_id)
                 {
                     mic.check = None;
+                    self.emit_ignored(text, TranscriptIgnoreReason::StaleGeneration);
                     return;
                 }
-                let command = addressed(&self.config, &text)
-                    .unwrap_or_default()
-                    .to_owned();
+                if text.trim().is_empty() {
+                    return;
+                }
+                let Some(command) = addressed(&self.config, &text) else {
+                    self.emit_ignored(text, TranscriptIgnoreReason::WakeWordNotMatched);
+                    return;
+                };
+                let command = command.to_owned();
+                if command.trim().is_empty() {
+                    self.emit_ignored(text, TranscriptIgnoreReason::EmptyCommand);
+                    return;
+                }
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     mic.check = None;
+                    self.emit_transcript(TranscriptEvent::Final(text));
                     self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
