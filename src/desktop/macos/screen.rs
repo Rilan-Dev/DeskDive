@@ -168,6 +168,16 @@ unsafe extern "C" {
         generation: u64,
         failed_display: *mut u32,
     ) -> i64;
+    fn dd_stream_try_capture(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        excluded_ids: *const u32,
+        excluded_count: usize,
+        generation: u64,
+        rgba_out: *mut u8,
+        rgba_len: usize,
+    ) -> i32;
 }
 
 use super::filter::{FilterCacheState, active_ids};
@@ -239,6 +249,22 @@ pub(crate) fn capture_capabilities() -> (bool, bool) {
 }
 
 pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
+    capture_inner(screens, bounds, None)
+}
+
+pub(super) fn capture_scaled(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: (u32, u32),
+) -> Result<RgbaImage, DesktopError> {
+    capture_inner(screens, bounds, Some(target_size))
+}
+
+fn capture_inner(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<RgbaImage, DesktopError> {
     let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
     check_access()?;
     let before =
@@ -246,11 +272,12 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
-    let frame = capture_displays(screens, bounds, excluded, generation).or_else(|error| {
-        // Access can be revoked while the native batch is in flight.
-        check_access()?;
-        Err(error)
-    })?;
+    let frame =
+        capture_displays(screens, bounds, target_size, excluded, generation).or_else(|error| {
+            // Access can be revoked while the native batch is in flight.
+            check_access()?;
+            Err(error)
+        })?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
@@ -262,6 +289,7 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
 fn capture_displays(
     screens: &[Screen],
     bounds: Rect,
+    target_size: Option<(u32, u32)>,
     excluded: [u32; 3],
     generation: u64,
 ) -> Result<RgbaImage, DesktopError> {
@@ -269,6 +297,71 @@ fn capture_displays(
         .iter()
         .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
     if unsafe { dd_has_screenshots() } {
+        // Fast path: resident SCStream latest-frame buffer for single-display capture.
+        {
+            let mut iter = selected.clone();
+            if let (Some(single), None) = (iter.next(), iter.next())
+                && single.pixels == bounds
+            {
+                let (tw, th) = target_size
+                    .filter(|&(w, h)| w > 0 && h > 0 && (w < bounds.width || h < bounds.height))
+                    .unwrap_or((bounds.width, bounds.height));
+                let (ids, count) = active_ids(excluded);
+                let byte_len = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+                let mut buf = vec![0u8; byte_len];
+                let rc = unsafe {
+                    dd_stream_try_capture(
+                        single.id,
+                        tw,
+                        th,
+                        ids.as_ptr(),
+                        count,
+                        generation,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                };
+                if rc == 0
+                    && let Some(img) = RgbaImage::from_raw(tw, th, buf)
+                {
+                    return Ok(img);
+                }
+            }
+        }
+        if let Some((tw, th)) = target_size
+            && tw > 0
+            && th > 0
+            && (tw < bounds.width || th < bounds.height)
+        {
+            let mut iter = selected.clone();
+            if let (Some(single), None) = (iter.next(), iter.next())
+                && single.pixels == bounds
+            {
+                let mut request = Screenshot {
+                    display: single.id,
+                    width: tw,
+                    height: th,
+                    image: None,
+                };
+                screenshots(std::slice::from_mut(&mut request), excluded, generation)?;
+                let image = request.take_image().ok_or_else(|| {
+                    DesktopError::Backend(format!("Missing ScreenCaptureKit display {}", single.id))
+                })?;
+                if image.width() != tw as usize || image.height() != th as usize {
+                    return Err(DesktopError::Backend(format!(
+                        "ScreenCaptureKit display {} changed size during capture",
+                        single.id
+                    )));
+                }
+                let out_bounds = Rect {
+                    x: 0,
+                    y: 0,
+                    width: tw,
+                    height: th,
+                };
+                return compose(out_bounds, [Ok((out_bounds, image))]);
+            }
+        }
         let mut targets = selected.clone().map(Screenshot::new);
         let mut first = targets.next();
         let mut batch;

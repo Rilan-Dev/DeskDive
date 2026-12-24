@@ -26,6 +26,9 @@ fn main() {
         let input = "src/overlay/macos/input.m";
         println!("cargo:rerun-if-changed={input}");
         build.clone().file(input).compile("deskdive_input");
+        let stream = "src/desktop/macos/stream.m";
+        println!("cargo:rerun-if-changed={stream}");
+        build.clone().file(stream).compile("deskdive_stream");
         build.file(file).compile("deskdive_capture");
         for framework in [
             "AVFoundation",

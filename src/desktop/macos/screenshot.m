@@ -203,7 +203,7 @@ bool dd_has_screenshots(void) {
     return available;
 }
 
-static NSArray<SCWindow *> *match_exclusions(SCShareableContent *content,
+NSArray<SCWindow *> *dd_match_exclusions(SCShareableContent *content,
                                              DDFilterKey *key, size_t count) {
     if (!count) return @[];
 
@@ -274,7 +274,7 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
             }
             if (content) {
                 DDFilterKey current = key;
-                NSArray<SCWindow *> *matches = match_exclusions(content, &current, excluded_count);
+                NSArray<SCWindow *> *matches = dd_match_exclusions(content, &current, excluded_count);
                 if (!matches) {
                     [batch fail:INT64_MIN display:0];
                     return;
@@ -316,6 +316,7 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                 SCStreamConfiguration *config = [SCStreamConfiguration new];
                 config.width = screen->width;
                 config.height = screen->height;
+                config.scalesToFit = YES;
                 config.showsCursor = NO;
                 if (!config) {
                     [batch fail:EIO display:screen->display];

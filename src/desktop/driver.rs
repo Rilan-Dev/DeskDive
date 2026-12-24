@@ -90,6 +90,17 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     }
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
+    /// Optional GPU-scaled capture. Backends that can scale before CPU readback
+    /// may return an image of exact target_size instead of full bounds.
+    fn capture_scaled(
+        &self,
+        bounds: Rect,
+        target_size: (u32, u32),
+    ) -> Result<RgbaImage, DesktopError> {
+        let _ = target_size;
+        self.capture(bounds)
+    }
+
     fn probe_app_exclusion(&self, _source: Rect, _excluded_apps: &[String]) -> AppCoverage {
         AppCoverage::Uncertain
     }
@@ -320,13 +331,28 @@ fn observe_inner(
         Ok(())
     };
     coverage()?;
-    let frame = driver.capture(bounds)?;
+    let target_size = if bounds.width > w || bounds.height > h {
+        let scale =
+            (f64::from(w) / f64::from(bounds.width)).min(f64::from(h) / f64::from(bounds.height));
+        let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+        (scaled(bounds.width), scaled(bounds.height))
+    } else {
+        (bounds.width, bounds.height)
+    };
+    let frame = if target_size != (bounds.width, bounds.height) {
+        driver.capture_scaled(bounds, target_size)?
+    } else {
+        driver.capture(bounds)?
+    };
     let captured_at = Instant::now();
     let (active_window, identity) = driver
         .active_window(apps)?
         .filter(|(w, _)| !semantic::app_excluded(apps, || w.app.as_deref()))
         .unzip();
-    if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
+    let dims = frame.dimensions();
+    if (dims != (bounds.width, bounds.height) && dims != target_size)
+        || monitors != driver.monitors()?
+    {
         return Err(DesktopError::Backend("capture geometry".into()));
     }
     let pointer = driver.pointer()?.and_then(|(x, y, left, right)| {
@@ -341,14 +367,11 @@ fn observe_inner(
             },
         })
     });
-    let frame = if frame.width() > w || frame.height() > h {
-        let scale =
-            (f64::from(w) / f64::from(frame.width())).min(f64::from(h) / f64::from(frame.height()));
-        let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+    let frame = if dims != target_size {
         image::imageops::resize(
             &frame,
-            scaled(frame.width()),
-            scaled(frame.height()),
+            target_size.0,
+            target_size.1,
             image::imageops::FilterType::Triangle,
         )
     } else {

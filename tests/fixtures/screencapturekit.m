@@ -133,6 +133,7 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
 
 @interface FixtureConfiguration : NSObject
 @property size_t width, height;
+@property BOOL scalesToFit;
 @property BOOL showsCursor;
 @end
 @implementation FixtureConfiguration
