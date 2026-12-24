@@ -96,6 +96,7 @@ Other `[control]` settings include the following.
 - `interrupt_on_external_input`: `false` by default. When enabled, external injected input may pause or trigger double-Escape, never approve confirmations, send F8 pointing, or restore monitor health.
 - `conversational_pointing`: opt-in Hold-F8 pointing cue (disabled unless configured).
 - `wayland_monitor`: `false` by default. Enables opt-in read-only evdev monitoring for physical interruption tracking on Linux Wayland.
+- `wayland_input`: `false` by default. Allows native Wayland pointer and keyboard actuation through the combined RemoteDesktop portal; resolves only with the portal grant and the opt-in read-only evdev monitor.
 - `wayland_restore_token`: `false` by default. Permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. Grants no input or approval rights.
 
 ### Voice capture timing and wake words
