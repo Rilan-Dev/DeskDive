@@ -8,18 +8,25 @@ use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::desktop::{InputEvent, InputKind, InputSource};
+use crate::desktop::{InputEvent, InputKind, InputSource, TextEntryEvidence};
 use crate::models::{BrainEvent, BrainInput, BudgetGuard, Ctx, Output, Pcm, SpeechEvent};
 use crate::overlay::{HudContext, HudCue, HudCueKind, HudPhase, OverlayEvent, PillState, Scene};
 
 use super::{work::Work, *};
 use SessionState::*;
+use gate::effect;
 
 pub(super) mod admission;
 pub(super) mod authority;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
+pub(super) mod external;
 mod feedback;
+mod intervention;
+mod ledger;
+use super::execution::{Attempt, Policy};
+use crate::session_events::{LocalSessionEvents, ReviewDisposition, SessionFact};
+use intervention::InputUse;
 pub(super) mod session;
 use feedback::ActionFeedback;
 use session::Step;
@@ -30,6 +37,15 @@ const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
 type Job = BoxFuture<'static, (Work, Completion)>;
+type BrowserCheck = BoxFuture<
+    'static,
+    (
+        CommandOrigin,
+        String,
+        Option<CommandReply>,
+        Result<Update, ControlError>,
+    ),
+>;
 type MemoryReloadTask = (
     Reply<()>,
     tokio::task::JoinHandle<Result<crate::config::MemorySnapshot, ControlError>>,
@@ -43,7 +59,7 @@ enum Completion {
     ),
     Admitted(Destination, Update, Result<AdmissionDecision, ControlError>),
     Proposed(Destination, Result<ResolvedAction, ControlError>),
-    Rechecked(ReviewApproval, Result<Gate, ControlError>),
+    Rechecked(ReviewApproval, Result<(), ControlError>),
     Submitted(
         Destination,
         Option<ReviewApproval>,
@@ -53,7 +69,7 @@ enum Completion {
     Observed(Reply<Observation>, Result<Observation, ControlError>),
     Annotated(
         Destination,
-        Result<Vec<OverlayShape>, ControlError>,
+        Result<Option<Arc<AnnotationLayer>>, ControlError>,
         Option<ResultMsg>,
     ),
 }
@@ -95,10 +111,14 @@ pub(super) struct Owner {
     pub(super) outcomes: broadcast::Sender<ReviewOutcome>,
     budget: Option<BudgetGuard>,
     monitor: MonitorState,
+    input_use: InputUse,
+    hint_repaint: Option<BoxFuture<'static, Result<(), OverlayError>>>,
+    f8_down: bool,
     review_ctrl: bool,
     status: ControlStatus,
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
+    browser_check: Option<BrowserCheck>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
     capture_request: CaptureRequest,
@@ -109,8 +129,9 @@ pub(super) struct Owner {
     overlay: Arc<dyn Overlay>,
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
-    shapes: Vec<OverlayShape>,
+    annotations: Option<Arc<AnnotationLayer>>,
     last_escape: Option<InputEvent>,
+    motion: intervention::MotionWindow,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
@@ -119,6 +140,7 @@ pub(super) struct Owner {
     block: Option<block::BlockRun>,
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
+    still_notice: Option<(StillExportNotice, Instant)>,
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
@@ -127,8 +149,10 @@ pub(super) struct Owner {
     instant_turn: bool,
     command_origin: Option<CommandOrigin>,
     command_acted: bool,
-    turn_outcome: CommandOutcome,
-    terminal: Option<(Reply<CommandOutcome>, CommandOutcome)>,
+    report: CommandReport,
+    terminal: Option<Reply<CommandReport>>,
+    session_tag: String,
+    protected_input: bool,
     audio_queue: VecDeque<(u64, Pcm)>,
     playing_turn: Option<u64>,
     dialogue: Option<Dialogue>,
@@ -139,7 +163,30 @@ pub(super) struct Owner {
     authority: authority::Authority,
     voice_grant: Option<GrantLease>,
     memory_reload_task: Option<MemoryReloadTask>,
-    pending_memory: Option<crate::config::MemorySnapshot>,
+    remote: external::Remote,
+    context: crate::context::SessionContext,
+    replacement_summary: Option<String>,
+    next_exchange: u64,
+    redirect_deadline: Option<Instant>,
+    binding: SurfaceBinding,
+    index: Box<crate::desktop::ObservationIndex>,
+    started: Instant,
+    topology: u64,
+    monitors: Vec<crate::desktop::MonitorInfo>,
+    stream: LocalSessionEvents,
+    next_pause: u64,
+    pause: Option<PauseId>,
+    intervention: Option<InterventionOrigin>,
+    takeover: Option<intervention::Takeover>,
+    next_proposal: u64,
+    attempt: Option<Arc<Attempt>>,
+    unresolved: Vec<ledger::PendingReceipt>,
+    reconcile_after: Option<Instant>,
+    policy: Arc<Policy>,
+    holding: Option<Arc<Attempt>>,
+    release_retry_finished: bool,
+    held: HeldInputs,
+    held_step: Option<StepRef>,
     local_locale: crate::i18n::Locale,
     local_skin: crate::config::SkinId,
     local_anchor: crate::config::HudAnchor,
@@ -191,14 +238,67 @@ impl Owner {
                 retired_base.saturating_add(*current_meter) >= limit
             })
         });
+        let session_id = Uuid::new_v4().to_string();
+        let instance_id = Uuid::new_v4();
+        let binding = desktop.binding();
+        let mut authority = Authority::new();
+        authority.bind(binding.reference);
+        let mut context = crate::context::SessionContext::default();
+        context
+            .reload_memory(config.memory.snapshot.clone())
+            .expect("validated memory");
         Self {
+            remote: external::Remote::new(
+                &session_id,
+                instance_id,
+                &config,
+                desktop.as_ref(),
+                overlay.as_ref(),
+            ),
+            index: Box::new(crate::desktop::ObservationIndex::new(
+                crate::desktop::index::ObservationScope {
+                    instance_id,
+                    session_id: &session_id,
+                    binding: binding.reference,
+                },
+            )),
+            stream: LocalSessionEvents::new(
+                &config.session_events,
+                instance_id,
+                session_id.clone(),
+            ),
+            binding,
+            context,
+            replacement_summary: None,
+            next_exchange: 0,
+            redirect_deadline: None,
+            started: Instant::now(),
+            topology: 1,
+            monitors: Vec::new(),
+            next_pause: 0,
+            pause: None,
+            intervention: None,
+            takeover: None,
+            next_proposal: 0,
+            attempt: None,
+            unresolved: Vec::new(),
+            reconcile_after: None,
+            holding: None,
+            release_retry_finished: false,
+            held: HeldInputs::default(),
+            held_step: None,
+            policy: Arc::new(Policy::new(&config, desktop.as_ref())),
             outcomes: broadcast::channel(16).0,
             budget,
             monitor: MonitorState::Healthy,
+            input_use: InputUse::Free,
+            hint_repaint: None,
+            f8_down: false,
             review_ctrl: false,
             events,
             status: ControlStatus {
-                session_id: Uuid::new_v4().to_string(),
+                supervision: None,
+                session_id,
                 generation_id: 1,
                 scene_revision: 0,
                 observation_id: None,
@@ -207,9 +307,12 @@ impl Owner {
                 review_id: None,
                 execution_epoch: ExecutionEpoch(1),
                 grant_owner: None,
+                pause_cause: None,
+                error_pause: false,
             },
             token: CancellationToken::new(),
             job: None,
+            browser_check: None,
             last: None,
             client_observation: None,
             capture_request: config.capture.clone(),
@@ -219,8 +322,9 @@ impl Owner {
             overlay,
             audio,
             models,
-            shapes: Vec::new(),
+            annotations: None,
             last_escape: None,
+            motion: Default::default(),
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
@@ -229,6 +333,7 @@ impl Owner {
             block: None,
             repeats: gate::RepeatGuard::default(),
             pending: None,
+            still_notice: None,
             active_command: None,
             hud_command: None,
             hud_seq: Arc::default(),
@@ -237,7 +342,9 @@ impl Owner {
             instant_turn: false,
             command_origin: None,
             command_acted: false,
-            turn_outcome: CommandOutcome::Completed,
+            report: CommandReport::default(),
+            session_tag: crate::logging::session_tag(),
+            protected_input: false,
             terminal: None,
             audio_queue: VecDeque::new(),
             playing_turn: None,
@@ -246,10 +353,10 @@ impl Owner {
             playback: None,
             runtime,
             muted: false,
-            authority: authority::Authority::new(),
+            authority,
             voice_grant: None,
             memory_reload_task: None,
-            pending_memory: None,
+
             local_locale: crate::i18n::Locale::default(),
             local_skin: crate::config::SkinId::default(),
             local_anchor: crate::config::HudAnchor::default(),
@@ -266,6 +373,11 @@ impl Owner {
         self.budget.as_ref().is_some_and(BudgetGuard::exceeded)
     }
 
+    fn set_monitor(&mut self, state: MonitorState) {
+        self.motion.clear();
+        self.monitor = state;
+    }
+
     pub(super) async fn run(
         mut self,
         mut controls: mpsc::Receiver<Control>,
@@ -274,6 +386,7 @@ impl Owner {
         hud: BoxStream<'static, Result<OverlayEvent, OverlayError>>,
     ) {
         let mut hud = hud.fuse();
+        let mut adapter = self.desktop.adapter_events().fuse();
         let mut panel = self.overlay.panel_actions().fuse();
         let mut tray_actions = self
             .runtime
@@ -298,8 +411,12 @@ impl Owner {
             // the idle check and registration of the receiver wakeup.
             let feedback_wakeup = self.dialogue.as_ref().and_then(Dialogue::feedback_wakeup);
             let draining_audio = self.finish_if_idle().await;
-            if state != self.status.state {
-                state = self.status.state;
+            if let Some(brain) = &self.dialogue {
+                brain.refresh_projection(&self.context, self.config.execution_mode);
+            }
+            let presented = self.presented_state();
+            if state != presented {
+                state = presented;
                 let _ = self.events.send(SessionEvent::State(state));
                 self.refresh_local_panel();
             }
@@ -310,17 +427,32 @@ impl Owner {
                 None => self.dialogue.as_ref().and_then(|brain| brain.deadline),
             };
             let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
+            // A retry can already have published Released and a notification.
+            let cleanup = self.holding.clone().filter(|_| self.attempt.is_none());
+            let expiry = self.remote.registry.next_expiry(REGISTRATION_TIMEOUT);
+            let hint_deadline = self.remote.hint.as_ref().map(|(_, until, _)| *until);
             let has_pending = self.pending.is_some();
-            let can_request = self.job.is_none();
+            let can_request = self.job.is_none() && self.browser_check.is_none();
             let has_work = self.has_work();
+            let entry_watch = self.pending.as_mut().and_then(|p| p.entry_watch.as_mut());
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                    self.pause_with_error(if has_pending {
-                        "Confirmation expired. The action was cancelled.".into()
+                    if has_pending {
+                        self.status.pause_cause = Some(PauseCause::Review(ReviewRejection::Expired));
+                        self.pause_with_error("Confirmation expired. The action was cancelled.").await;
                     } else {
-                        ModelError::DeadlineExceeded.to_string()
-                    }).await;
+                        self.pause_failure(ModelError::DeadlineExceeded, FailureDetail::new(FailureStage::Brain, FailureKind::Deadline)).await;
+                    }
+                }
+                Some(message) = adapter.next() => {
+                    if matches!(message, crate::surface::AdapterMessage::Close) {
+                        if self.status.state == Terminated { continue; }
+                        self.set_monitor(MonitorState::Failed);
+                        let _ = self.pause_for(PauseCause::MonitorLost).await;
+                    } else {
+                        let _ = self.adapter(message).await;
+                    }
                 }
                 input = inputs.next(), if self.monitor != MonitorState::Failed => match input {
                     Some(Ok(event)) => {
@@ -328,24 +460,82 @@ impl Owner {
                             && event.source == InputSource::Physical
                             && self.intervention_available()
                         {
-                            self.monitor = MonitorState::Healthy;
+                            self.set_monitor(MonitorState::Healthy);
                         }
                         self.input(event).await;
                     }
                     failure => {
-                        self.monitor = MonitorState::Failed;
+                        self.set_monitor(MonitorState::Failed);
+                        let caps = self.desktop.capabilities();
+                        if caps.capture && !caps.input_injection {
+                            // The optional monitor cannot revoke read-only observation.
+                            continue;
+                        }
+                        self.status.pause_cause = Some(PauseCause::MonitorLost);
                         let reason = failure.and_then(Result::err).map_or_else(|| "disconnected".into(), |e| e.to_string());
                         self.pause_with_error(format!("Physical input monitor unavailable: {reason}")).await;
                     }
                 },
+                _ = async { cleanup.as_ref().unwrap().reconciled.notified().await }, if cleanup.is_some() => {
+                    if self.hold_state() != HoldState::Released {
+                        // Transport loss ends retries without clearing the held inputs.
+                        self.release_retry_finished = true;
+                        continue;
+                    }
+                    self.holding = None;
+                    self.input_state(HeldInputs::default());
+                    let step = &cleanup.as_ref().unwrap().step;
+                    if !self.protected_input && step.origin.session_id == self.status.session_id {
+                        tracing::debug!(target: "deskdive::control",
+                            session_tag = self.session_tag.as_str(), epoch = step.origin.epoch.0,
+                            proposal = step.proposal_id, step = step.step_index,
+                            pause = self.pause.map(|id| id.0), release_state = "known",
+                            held_after = self.held.known_count(), "release_reconciled");
+                    }
+                }
+                result = async { self.hint_repaint.as_mut().unwrap().await }, if self.hint_repaint.is_some() => {
+                    self.hint_repaint = None;
+                    if let Err(error) = result {
+                        self.report_error(error);
+                    }
+                }
+                _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
+                    let working = self.remote.active();
+                    let expired = self.remote.registry.expire_inactive(Instant::now(), REGISTRATION_TIMEOUT);
+                    for &client in &expired {
+                        self.forget_client(client);
+                    }
+                    for connection in &self.remote.connections {
+                        if expired.contains(&connection.binding().registration_id) {
+                            connection.revoke();
+                        }
+                    }
+                    if (working && !self.remote.active()) || self.remote.inflight.as_ref().is_some_and(|m|expired.contains(&m.client)) {
+                        let _ = self.pause_for(PauseCause::ExternalInput).await;
+                    }
+                }
+                _ = async { tokio::time::sleep_until(hint_deadline.unwrap()).await }, if hint_deadline.is_some() => {
+                    self.retire_pointing();
+                    let _ = self.paint_pointing().await;
+                }
                 Some(event) = hud.next() => match event {
                     Ok(event) => self.overlay_event(event, &mut inputs).await,
                     Err(_) => { let _ = self.interrupt(Terminated).await; }
                 },
+                reason = async { entry_watch.unwrap().await }, if can_request && entry_watch.is_some() => {
+                    self.reject_review(reason).await;
+                }
                 control = controls.recv() => match control {
                     Some(control) => self.control(control, &mut inputs).await,
                     None => break,
                 },
+                (origin, text, reply, shortcut) = async { self.browser_check.as_mut().unwrap().await }, if self.browser_check.is_some() => {
+                    self.browser_check = None;
+                    match shortcut {
+                        Ok(update) => self.admit_command(origin, text, reply, Some(update)).await,
+                        Err(error) => self.reject_command(reply, error),
+                    }
+                }
                 Some(action) = panel.next(), if self.runtime.handle_panel_locally => {
                     self.handle_panel_action(action).await;
                 }
@@ -362,7 +552,7 @@ impl Owner {
                     &mut self.job,
                     &mut self.speech,
                     has_pending,
-                    self.status.state,
+                    &self.status,
                 ), if has_work => match work {
                     TurnWork::Dialogue(event) => self.brain_event(event).await,
                     TurnWork::Playback(Ok(())) => {
@@ -372,13 +562,20 @@ impl Owner {
                     }
                     TurnWork::Playback(Err(error)) => {
                         self.clear_playback();
-                        self.pause_with_error(error).await;
+                        self.pause_failure(error, FailureDetail::new(FailureStage::Audio, FailureKind::Failed)).await;
                     }
                     TurnWork::Job(work, completion) => {
                         let work = *work;
-                        self.record_work(&work);
                         self.job = None;
+                        if self.input_use == InputUse::Actuating { self.input_use = InputUse::Free; }
                         self.active_command = None;
+                        // ROI validation can reject a successful capture. Only publish
+                        // a client observation that will replace the previous view.
+                        if let Completion::Observed(reply, Err(error)) = completion {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                        self.record_work(&work);
                         self.review_observation = match completion {
                             Completion::Admitted(_, _, Ok(AdmissionDecision::Review { .. }))
                                 if self.overlay.supports_confirmation() =>
@@ -390,18 +587,19 @@ impl Owner {
                             }
                             _ => None,
                         };
-                        if let Completion::Observed(reply, Err(error)) = completion {
-                            let _ = reply.send(Err(error));
-                            continue;
-                        }
-                        if let Some(frame) = &work.last {
-                            self.progress.captured(frame);
-                        }
-                        if matches!(completion, Completion::Observed(..))
-                            && let Some(previous) = self.client_observation.as_ref().or(self.last.as_ref())
-                            && let Some(current) = work.last.as_ref()
-                        {
-                            self.progress.observe(previous, current);
+                        if let Some(current) = &work.last {
+                            let settled = self.progress.captured(current);
+                            // A deferred action consumes its next sample above. An
+                            // automatic frame is a baseline only while it is current.
+                            if !settled && matches!(completion, Completion::Observed(..))
+                                && let Some(previous) = self.client_observation.as_ref().or_else(|| {
+                                    self.last.as_ref().filter(|last| {
+                                        self.status.observation_id == Some(last.observation_id)
+                                    })
+                                })
+                            {
+                                self.progress.observe(previous, current);
+                            }
                         }
                         if work.client_frame {
                             self.client_observation = work.last;
@@ -422,7 +620,7 @@ impl Owner {
                                     Err(error) => self.finish_step(reply, None, Err(error)),
                                 }
                             }
-                            (_, completion) => self.complete(completion).await,
+                            (_, completion) => self.complete(completion, work.entry).await,
                         }
                     }
                     TurnWork::Speech(speech) => self.speech_event(speech).await,
@@ -434,8 +632,14 @@ impl Owner {
                     self.dialogue.as_mut().unwrap().flush_input();
                 }
                 request = requests.recv(), if can_request => match request {
-                    Some(Request::Submit(queued_at, owner, envelope, update, reply)) => {
-                        let grant = match owner.filter(|_| self.authority.is_active()) {
+                    Some(Request::Submit(queued_at, owner, envelope, update, options, reply)) => {
+                        if owner.is_some() && !effect(&update).requires_execution_authority()
+                            && let Some(holder) = self.authority.current_owner()
+                        {
+                            let _ = reply.send(Err(ControlError::Busy(holder)));
+                            continue;
+                        }
+                        let grant = match owner.filter(|_| effect(&update).requires_execution_authority() && self.authority.is_active()) {
                             Some(owner) => {
                                 match self.authority.acquire(owner, None, Instant::now().into()) {
                                     Ok(lease) => Some(lease),
@@ -449,6 +653,7 @@ impl Owner {
                         };
                         let reply = Destination {
                             queued: queued_at.elapsed(),
+                            options,
                             grant,
                             caller: Some(reply),
                             ..Destination::new(self.proposal_origin())
@@ -488,10 +693,7 @@ impl Owner {
                         Err(ControlError::Blocked(Reviewing))
                     } else {
                         match reloaded {
-                            Ok(Ok(snapshot)) => {
-                                self.apply_memory_snapshot(snapshot);
-                                Ok(())
-                            }
+                            Ok(Ok(snapshot)) => self.apply_memory_snapshot(snapshot),
                             Ok(Err(error)) => Err(error),
                             Err(_) => Err(ControlError::InvalidRequest("Memory loader unavailable".into())),
                         }
@@ -502,6 +704,26 @@ impl Owner {
             }
         }
         let _ = self.interrupt(Terminated).await;
+        self.reconcile_shutdown().await;
+    }
+
+    async fn reconcile_shutdown(&mut self) {
+        let Some(attempt) = self.holding.clone() else {
+            return;
+        };
+        let mut reconciled = std::pin::pin!(attempt.reconciled.notified());
+        reconciled.as_mut().enable();
+        if self.hold_state() == HoldState::ReleasePending && !self.release_retry_finished {
+            self.release_retry_finished =
+                tokio::time::timeout(Duration::from_millis(250), reconciled)
+                    .await
+                    .is_ok();
+        }
+        // Only the retry task knows whether an in-flight press has settled.
+        if self.hold_state() == HoldState::Released {
+            self.holding = None;
+            self.input_state(HeldInputs::default());
+        }
     }
 
     async fn control(
@@ -510,6 +732,23 @@ impl Owner {
         inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
     ) {
         match control {
+            Control::Connect(scope, reply) => {
+                let _ = reply.send(self.connect_local(scope));
+            }
+            Control::TapSharing(id, reply) => {
+                let result = if self.remote.connections.iter().any(|c| {
+                    c.binding().connection_id == id
+                        && c.binding().scope == crate::surface::ConnectionScope::FrameTap
+                        && c.accepts(c.binding())
+                }) {
+                    self.remote.tap = crate::overlay::FrameTapState::Sharing;
+                    Ok(())
+                } else {
+                    Err(ControlError::Unavailable)
+                };
+                let _ = reply.send(result);
+            }
+            Control::Disconnect(id) => self.disconnect_local(id),
             Control::Cancel(id, reply) => {
                 let _ = reply.send(self.cancel_review(id).await);
             }
@@ -522,7 +761,14 @@ impl Owner {
                 if self.dialogue.is_some() || self.client_observation.is_some() {
                     status.observation_id = self.client_id();
                 }
-                let _ = reply.send(Ok(status));
+                let notice = self.still_notice.and_then(|(notice, since)| {
+                    (matches!(
+                        notice,
+                        StillExportNotice::Reviewing | StillExportNotice::Saving
+                    ) || since.elapsed() < Duration::from_secs(3))
+                    .then_some(notice)
+                });
+                let _ = reply.send(Ok((status, notice)));
             }
             Control::AcquireGrant(owner, ttl, reply) => {
                 let result = if !self.authority.is_active() {
@@ -539,11 +785,32 @@ impl Owner {
                     let _ = reply.send(Ok(()));
                 }
             }
+            Control::External(request, reply) => self.external_request(*request, reply).await,
+            Control::ObservationAccess(client, reply) => {
+                let _ = reply.send(self.observation_access(client));
+            }
+            Control::Semantic(source, sample, reply) => {
+                let _ = reply.send(self.publish_semantic(*source, *sample));
+            }
+            Control::Delivered(client, id, view, reply) => {
+                let _ = reply.send(self.delivered(client, id, view));
+            }
+            Control::Adapter(message, reply) => {
+                let _ = reply.send(self.adapter(*message).await);
+            }
+            Control::ReleaseAll(reply) => {
+                let _ = reply.send(self.priority_release().await);
+            }
+            Control::Events(reply) => {
+                let _ = reply.send(Ok(self.stream.reader()));
+            }
             Control::Subscribe(reply) => {
                 let _ = reply.send(Ok(self.events.subscribe()));
             }
             Control::Stop(reply) => {
-                let _ = reply.send(self.interrupt(Terminated).await);
+                let result = self.interrupt(Terminated).await;
+                self.reconcile_shutdown().await;
+                let _ = reply.send(result);
             }
             Control::BeginEdit(reply) => {
                 let _ = reply.send(self.begin_edit().await);
@@ -551,7 +818,7 @@ impl Owner {
             Control::ReconnectMonitor(reply) => {
                 if self.monitor == MonitorState::Failed {
                     *inputs = self.desktop.events();
-                    self.monitor = MonitorState::AwaitingPhysicalInput;
+                    self.set_monitor(MonitorState::AwaitingPhysicalInput);
                 }
                 let _ = reply.send(Ok(()));
             }
@@ -569,11 +836,13 @@ impl Owner {
             Control::ResetSession(reason, reply) => {
                 let _ = reply.send(self.reset_session(reason).await);
             }
-            Control::Pause(reply) => {
+            Control::Pause(cause, reply) => {
                 let result = if self.status.state == Terminated {
                     Err(ControlError::Blocked(Terminated))
+                } else if self.status.state == Paused {
+                    Ok(())
                 } else {
-                    self.interrupt(Paused).await
+                    self.pause_for(cause).await
                 };
                 let _ = reply.send(result);
             }
@@ -642,7 +911,7 @@ impl Owner {
             OverlayEvent::ResumeClicked => {
                 if self.monitor == MonitorState::Failed {
                     *inputs = self.desktop.events();
-                    self.monitor = MonitorState::AwaitingPhysicalInput;
+                    self.set_monitor(MonitorState::AwaitingPhysicalInput);
                     return;
                 }
                 if matches!(self.status.state, Paused | Editing) {
@@ -670,84 +939,22 @@ impl Owner {
             OverlayEvent::SubmitCommand(text) => {
                 // Only an explicit commit from the local editor can resume editing.
                 if self.status.state == Editing {
-                    match self.resume().await {
-                        Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
-                        Err(error) => self.report_error(error),
-                    }
-                }
-            }
-        }
-    }
-
-    async fn input(&mut self, event: InputEvent) {
-        if event.source == InputSource::Synthetic {
-            return;
-        }
-        // Physical events can queue while a local speech interruption drains.
-        let running = self.status.state == Running
-            || (matches!(self.status.state, Ready | Listening)
-                && self.authority.current_owner().is_some())
-            || self.job.is_some() && self.pending.is_none()
-            || (self.status.state == Listening
-                && self.takeover_until.is_some_and(|until| event.at <= until));
-        let takeover = match event.kind {
-            InputKind::Key {
-                ref key,
-                pressed: true,
-            } if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc") => {
-                if self
-                    .last_escape
-                    .as_ref()
-                    .and_then(|last| event.interval_since(last))
-                    .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW)
-                {
-                    self.last_escape = None;
-                    let _ = self.interrupt(Terminated).await;
-                    return;
-                }
-                self.last_escape = Some(event);
-                if !matches!(self.status.state, Paused | Terminated) {
-                    let _ = self.interrupt(Paused).await;
-                }
-                return;
-            }
-            InputKind::Key { key, pressed } if self.status.state == Reviewing => {
-                match key.to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" | "control_l" | "control_r" => {
-                        self.review_ctrl = pressed && self.job.is_none();
-                        return;
-                    }
-                    "enter" | "return" | "ctrl+enter"
-                        if pressed
-                            && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
+                    if let Err(error) = self.resume().await {
+                        self.report_error(error);
+                    } else if self.remote.edit_destination
+                        == crate::host::CommandDestination::LocalBrain
                     {
-                        self.review_ctrl = false;
-                        self.activate_review(
-                            self.status.review_id.unwrap(),
-                            ReviewOrigin::PhysicalShortcut,
-                        )
-                        .await;
-                        return;
+                        self.command(CommandOrigin::LocalText, text, None).await;
+                    } else if !text.trim().is_empty()
+                        && let Err(error) = self
+                            .remote
+                            .registry
+                            .handoff(self.remote.edit_destination, text)
+                    {
+                        self.report_error(error);
                     }
-                    _ => pressed,
                 }
             }
-            InputKind::Key { pressed, .. } => pressed,
-            // The user must be able to move the pointer to a trusted decision.
-            InputKind::Motion { dx, dy } => {
-                running
-                    && dx.hypot(dy) > self.config.deadband_px
-                    && self.overlay.active_trusted().is_none()
-            }
-            InputKind::Button {
-                pressed,
-                on_overlay,
-                ..
-            } => pressed && !on_overlay,
-            InputKind::Scroll { delta } => delta != 0,
-        };
-        if takeover && (running || self.status.state == Reviewing) {
-            let _ = self.interrupt(Paused).await;
         }
     }
 
@@ -786,7 +993,7 @@ impl Owner {
             }
             Pause => {
                 if self.status.state != Terminated {
-                    let _ = self.interrupt(Paused).await;
+                    let _ = self.pause_for(PauseCause::Operator).await;
                 }
             }
             StartRecording | StopRecording => return,
@@ -835,8 +1042,26 @@ impl Owner {
 
     fn hud_context(&self) -> HudContext {
         HudContext {
+            annotations: self.annotations.clone(),
             generation_id: self.status.generation_id,
             command: self.hud_command.clone(),
+            pause_cause: self.status.pause_cause,
+            error_pause: self.status.error_pause,
+            pointer_hint: self
+                .remote
+                .hint
+                .as_ref()
+                .filter(|(_, until, hint)| {
+                    *until > Instant::now() && hint.topology_revision == self.topology
+                })
+                .map(|(_, _, hint)| hint.clone()),
+            pointing_cue: match self.input_use {
+                InputUse::Pointing(cue) if self.remote.hint.is_none() => cue.point,
+                _ => None,
+            },
+            notice: matches!(self.input_use, InputUse::Pointing(_))
+                .then_some(crate::i18n::MsgKey::PointingActive)
+                .or_else(|| self.supervision().messages().next()),
             ..Default::default()
         }
     }
@@ -852,21 +1077,35 @@ impl Owner {
             Terminated => PillState::Terminated,
         };
         // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        });
+        let bounds = self
+            .annotations
+            .as_ref()
+            .map(|a| a.source_bounds)
+            .or_else(|| {
+                self.last
+                    .as_ref()
+                    .or(self.client_observation.as_ref())
+                    .map(|o| o.bounds)
+            })
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
         Scene {
             revision: self.status.scene_revision,
             bounds,
-            shapes: self.shapes.clone(),
+            shapes: self
+                .annotations
+                .as_ref()
+                .map(|a| a.shapes.clone())
+                .unwrap_or_default(),
             pill,
         }
     }
 
-    async fn complete(&mut self, completion: Completion) {
+    async fn complete(&mut self, completion: Completion, entry: Option<TextEntryEvidence>) {
         match completion {
             Completion::Prompt(origin, reply, result) => {
                 if !self.permits(&origin) {
@@ -887,7 +1126,7 @@ impl Owner {
                     }
                 }
                 if let Err(error) = &result {
-                    self.pause_with_error(error).await;
+                    self.pause_failure(error, FailureDetail::from_control(error)).await;
                 }
                 let result = if result.is_ok() && self.spending_limit_reached() {
                     let error = ControlError::InvalidRequest("Session spending limit reached".into());
@@ -903,6 +1142,7 @@ impl Owner {
             Completion::Admitted(reply, update, result) => match result {
                 Ok(AdmissionDecision::Allow) => self.execute(update, reply, None),
                 Ok(AdmissionDecision::Plan(action)) => {
+                    self.attempt = None;
                     let work = self.work_for(&reply);
                     let frame = work.last.as_ref().expect("plan needs a source frame");
                     let mut step = Step::new(&update, false).expect("admitted desktop action");
@@ -935,7 +1175,9 @@ impl Owner {
                         preview.clone().into_iter().collect()
                     };
                     let mut scene = self.scene();
-                    scene.bounds = frame.bounds;
+                    if scene.shapes.is_empty() {
+                        scene.bounds = frame.bounds;
+                    }
                     let context = self.hud_context();
                     self.active_command = reply.active_tool();
                     self.job = Some(Box::pin(async move {
@@ -947,7 +1189,8 @@ impl Owner {
                     }));
                 }
                 Ok(AdmissionDecision::Review { review_id }) => {
-                    if !self.overlay.supports_confirmation() {
+                    if !self.overlay.supports_confirmation() || !self.intervention_available() {
+                        self.review_fact(review_id, ReviewDisposition::Unavailable);
                         self.finish_step(
                             reply,
                             None,
@@ -957,7 +1200,7 @@ impl Owner {
                         );
                         return;
                     }
-                    self.propose(update, reply, review_id);
+                    self.propose(update, reply, review_id, entry);
                 }
                 Ok(AdmissionDecision::Block(reason)) => {
                     self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
@@ -973,13 +1216,20 @@ impl Owner {
                     let pending = self.pending.as_mut().expect("active proposal");
                     pending.prompt.deadline = Instant::now() + self.config.review_timeout;
                     pending.pin = Some(pin);
+                    if matches!(pending.update, Update::StillExport) {
+                        self.still_notice = Some((StillExportNotice::Reviewing, Instant::now()));
+                    }
                 });
                 if let Err(error) = &result {
+                    self.status.pause_cause = Some(PauseCause::Review(match error {
+                        ControlError::ReviewRejected(reason) => *reason,
+                        _ => ReviewRejection::EvidenceUnavailable,
+                    }));
                     self.pause_with_error(error).await;
                 }
                 // A tool has one response, delivered after review. Retain only
                 // the counts until then. A local submitter gets the pause now.
-                if result.is_ok() && reply.caller.is_none() && let Some(run) = &mut self.block {
+                if result.is_ok() && !reply.local() && let Some(run) = &mut self.block {
                     run.discard_tail();
                     return;
                 }
@@ -989,15 +1239,27 @@ impl Owner {
                 );
             }
             Completion::Rechecked(approval, result) => {
-                if let Err(error) = &result {
-                    self.report_error(error);
-                }
                 self.rechecked(approval, result).await;
             }
             Completion::Submitted(reply, approval, progress, result) => {
+                if reply.still {
+                    let notice = if matches!(result, Ok(ResultMsg::StillExported { .. })) {
+                        StillExportNotice::Saved
+                    } else {
+                        StillExportNotice::Failed
+                    };
+                    self.still_notice = Some((notice, Instant::now()));
+                }
+                if let Err(ControlError::ReviewRejected(reason)) = result {
+                    let failure = self.reject_review(reason).await;
+                    self.finish_step(reply, approval, Ok(failure));
+                    return;
+                }
                 let halt = if progress.is_some_and(|progress| self.progress.record(progress)) {
+                    self.status.pause_cause = Some(PauseCause::NoProgress);
                     Some(gate::INEFFECTIVE_REASON)
                 } else if self.verify_budget.exhausted(&result) {
+                    self.status.pause_cause = Some(PauseCause::NoProgress);
                     Some("Paused after three unsuccessful verifications")
                 } else if matches!(result, Err(ControlError::Desktop(DesktopError::Cancelled))) {
                     Some("Desktop action cancelled")
@@ -1005,19 +1267,38 @@ impl Owner {
                     None
                 };
                 if let Some(reason) = halt {
-                    self.finalize_active_step(&result);
                     if matches!(result, Ok(ResultMsg::AppliedUnverified { .. } | ResultMsg::Verified(Evidence { verdict: Verdict::Uncertain { .. }, .. }))) {
                         self.record_outcome(CommandOutcome::AppliedUnverified);
                     }
+                    // Settle the correlated result before interruption refuses it.
+                    // A block must count the landed step without admitting its tail.
+                    if reply.external && (result.is_ok() || self.block.is_some()) {
+                        self.status.state = Paused;
+                        self.finish_step(reply, approval, result);
+                        self.pause_with_error(reason).await;
+                        return;
+                    }
+                    self.finalize_active_step(&result);
                     self.pause_with_error(reason).await;
-                } else if result.is_err() && let Err(error) = self.desktop.release_all_inputs().await {
-                    self.pause_with_error(error).await;
+                } else if result.is_err() && self.holding.is_none() {
+                    let cleanup = hold::release(&self.desktop).await;
+                    self.released(cleanup.is_ok());
+                    if let Err(error) = cleanup {
+                        self.pause_with_error(error).await;
+                    }
                 }
-                let result = match result {
-                    Err(ControlError::Desktop(DesktopError::StaleObservation(_))) => {
+                let code = self.attempt.as_ref().and_then(|a| a.progress.lock().unwrap().refusal);
+                if approval.is_some() && code == Some(RefusalCode::StaleTarget) {
+                    let failure = self.reject_review(ReviewRejection::TargetChanged).await;
+                    self.finish_step(reply, approval, Ok(failure));
+                    return;
+                }
+                let result = match (result, code) {
+                    (Err(_), Some(code)) => Ok(ResultMsg::Failed(code.label().into())),
+                    (Err(ControlError::Desktop(DesktopError::StaleObservation(_))), _) => {
                         Ok(self.nack("Stale observation"))
                     }
-                    result => result,
+                    (result, _) => result,
                 };
                 self.finish_step(reply, approval, result);
             }
@@ -1025,8 +1306,8 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Completion::Annotated(reply, result, receipt) => {
-                let result = result.map(|shapes| {
-                    self.shapes = shapes;
+                let result = result.map(|annotations| {
+                    self.annotations = annotations;
                     self.status.scene_revision += 1;
                     receipt.unwrap_or_else(|| self.ack())
                 });
@@ -1038,7 +1319,10 @@ impl Owner {
     fn context(&self, cancellation_token: CancellationToken) -> Ctx {
         Ctx {
             budget: self.budget.clone(),
-            memory: self.config.memory.clone(),
+            memory: crate::config::MemoryConfig {
+                snapshot: self.context.memory.clone(),
+                ..self.config.memory.clone()
+            },
             execution_mode: self.config.execution_mode,
             command_origin: None,
             session_id: self.status.session_id.clone(),
@@ -1067,7 +1351,14 @@ impl Owner {
     }
 
     fn work_for(&self, reply: &Destination) -> Work {
-        if reply.caller.is_some() && self.client_observation.is_some() {
+        if reply.local()
+            && (self.client_observation.is_some()
+                || self.progress.awaiting_capture()
+                || self
+                    .last
+                    .as_ref()
+                    .is_some_and(|frame| Some(frame.observation_id) != self.status.observation_id))
+        {
             Work {
                 capture_request: self.target_capture(reply),
                 ..self.client_work()
@@ -1080,7 +1371,17 @@ impl Owner {
     fn work(&self) -> Work {
         Work {
             ctx: self.context(self.token.child_token()),
+            attempt: self.attempt.clone(),
+            binding: self.binding,
+            topology: self.topology,
+            semantic: match &self.attempt {
+                Some(attempt) => attempt.semantic.clone(),
+                None => self.remote.semantic.clone(),
+            },
+            policy: self.policy.clone(),
             pacing: self.config.pacing,
+            post_action: PostAction::Automatic,
+            entry: None,
             verify: self.models.verify.clone(),
             motor: self.models.motor.clone(),
             decider: self.models.decider.clone(),
@@ -1159,7 +1460,23 @@ impl Owner {
             Some(id) => Some(id) != expected && !cancels_reviewed,
             None => from_brain && admission::uses_frame_coordinates(update),
         };
-        if stale {
+        // Without an eligible image the Brain can recover by requesting a
+        // fresh frame. Never extend this to a target or a client submission.
+        let recovering = from_brain
+            && expected.is_none()
+            && matches!(
+                update,
+                Update::Ready(Action::Inspect { target: None } | Action::Wait(_))
+            );
+        if stale && !recovering {
+            if !self.protected_input
+                && !gate::protected_entry(update)
+                && update.node_ids().next().is_none()
+            {
+                tracing::debug!(target: "deskdive::control", stage = "owner_reject", kind = "stale_observation",
+                    from_brain, supplied_id = envelope.observation_id.is_some(), eligible_id = expected.is_some(),
+                    captured = self.last.is_some(), generation = status.generation_id, "observation_rejected");
+            }
             return Some(Ok(self.nack("Stale observation")));
         }
         if blocked(status.state) && !matches!(update, Update::Ready(Action::Stop)) {
@@ -1168,7 +1485,7 @@ impl Owner {
         None
     }
 
-    fn input_error(&self, update: &Update) -> Option<ControlError> {
+    fn input_error(&self, update: &Update, can_recapture: bool) -> Option<ControlError> {
         if self
             .config
             .execution_mode
@@ -1176,10 +1493,28 @@ impl Owner {
         {
             return None;
         }
-        if !gate::acts_on_desktop(update) {
+        if !effect(update).is_actuation() {
             return None;
         }
         let caps = self.desktop.capabilities();
+        if self.desktop.binding() != self.binding
+            || self.holding.is_some()
+            || !self.held.clear()
+            || (self.reconcile_after.is_some() && !can_recapture)
+            || self.binding.kind == SurfaceKind::ExternalCapture
+            || (self.binding.kind != SurfaceKind::Native
+                && matches!(update, Update::Ready(Action::Text(_)))
+                && !self
+                    .config
+                    .surface
+                    .external
+                    .as_ref()
+                    .is_some_and(|s| s.allow_text))
+            || (self.binding.kind != SurfaceKind::Native
+                && matches!(update, Update::SemanticAction { .. }))
+        {
+            return Some(DesktopError::Unavailable("input_unavailable".into()).into());
+        }
         if !caps.input_injection {
             return Some(
                 DesktopError::Unavailable(
@@ -1192,13 +1527,61 @@ impl Owner {
         self.require_monitor().err()
     }
 
-    async fn submit(&mut self, envelope: Envelope, update: Update, reply: Destination) {
-        let from_brain = reply.caller.is_none() && !self.instant_turn && self.dialogue.is_some();
+    fn still_enabled(&self) -> bool {
+        self.binding.kind == SurfaceKind::Native
+            && !matches!(
+                self.command_origin,
+                Some(
+                    CommandOrigin::Mcp
+                        | CommandOrigin::Acp
+                        | CommandOrigin::Companion
+                        | CommandOrigin::ProvisionalSpeech
+                        | CommandOrigin::Model
+                )
+            )
+            && self
+                .config
+                .screenshots
+                .dir
+                .as_ref()
+                .is_some_and(|d| !d.as_os_str().is_empty())
+            && self.desktop.capabilities().capture
+            && self.overlay.is_visible_surface()
+            && match self.config.execution_mode {
+                ExecutionMode::Standard => true,
+                ExecutionMode::StepConfirm => {
+                    self.overlay.supports_confirmation() && self.intervention_available()
+                }
+                ExecutionMode::DryRun | ExecutionMode::Guide => false,
+            }
+    }
+
+    async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
+        reply.still = ControlValidation::still_request(&update);
+        let from_brain = !reply.local() && !self.instant_turn && self.dialogue.is_some();
+        if self.remote.active() && !reply.external && effect(&update).requires_execution_authority()
+        {
+            self.respond(reply, Err(ControlError::Busy(GrantOwner::Mcp)));
+            return;
+        }
         if let Some(rejected) = self.reject(&envelope, &update, from_brain) {
             self.respond(reply, rejected);
             return;
         }
-        if let Err(error) = ControlValidation::update(&update) {
+        let still = matches!(update, Update::StillExport)
+            && from_brain
+            && reply.tool.is_some()
+            && self
+                .dialogue
+                .as_ref()
+                .is_some_and(|brain| brain.connected() && !brain.dormant && brain.still_enabled)
+            && self.turn.as_ref().is_some_and(|turn| !turn.still_requested)
+            && self.still_enabled()
+            && self.permits(&reply.origin);
+        if !still && let Err(error) = ControlValidation::update(&update) {
+            if from_brain && matches!(update, Update::StillExport) && reply.tool.is_some() {
+                self.still_notice = Some((StillExportNotice::Unavailable, Instant::now()));
+            }
             let result = match error {
                 ControlError::InvalidRequest(reason) if reply.tool.is_some() => {
                     Ok(ResultMsg::Failed(reason))
@@ -1230,17 +1613,27 @@ impl Owner {
         // A capture-only desktop can be watched but not driven. This runs before
         // anything is proposed for review or handed to a motor or the launcher,
         // so no route to the desktop is left open, semantic actions included.
-        if let Some(error) = self.input_error(&update) {
+        let can_recapture = !reply.local() && !admission::uses_frame_coordinates(&update);
+        if let Some(error) = self.input_error(&update, can_recapture) {
             self.respond(reply, Err(error));
             return;
         }
-        if reply.caller.is_some()
+        if reply.local()
             && reply.grant.is_none()
-            && gate::acts_on_desktop(&update)
+            && effect(&update).requires_execution_authority()
             && let Some(holder) = self.authority.current_owner()
         {
             self.respond(reply, Err(ControlError::Busy(holder)));
             return;
+        }
+        if matches!(self.input_use, InputUse::Pointing(_)) {
+            self.retire_pointing();
+            if !matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_))
+                && let Err(error) = self.paint_pointing().await
+            {
+                self.respond(reply, Err(error.into()));
+                return;
+            }
         }
         self.status.next_seq += 1;
         if matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_)) {
@@ -1253,10 +1646,11 @@ impl Owner {
             self.respond(reply, result);
             return;
         }
-        if reply.caller.is_some() && !matches!(update, Update::Begin(_) | Update::Delta(_)) {
+        if reply.local() && !matches!(update, Update::Begin(_) | Update::Delta(_)) {
             self.begin_turn();
+            reply.origin = self.proposal_origin();
         }
-        if !gate::acts_on_desktop(&update) {
+        if !effect(&update).requires_execution_authority() {
             self.execute(update, reply, None);
             return;
         }
@@ -1279,6 +1673,23 @@ impl Owner {
         approval: Option<ReviewApproval>,
         mut result: Result<ResultMsg, ControlError>,
     ) {
+        if self.pending.is_none() {
+            if let (Some(brain), Some(command), Some(attempt)) =
+                (&self.dialogue, &reply.tool, &self.attempt)
+                && brain.projection.receiver_count() > 0
+            {
+                brain.projection.send_if_modified(|state| {
+                    if reply.exchange != Some(state.response.exchange)
+                        || attempt.step.origin != state.response.origin
+                    {
+                        return false;
+                    }
+                    state.tool = Some((command.clone(), attempt.step.clone()));
+                    true
+                });
+            }
+            self.settle_attempt(&result);
+        }
         self.finalize_active_step(&result);
         if self.block.is_none() {
             self.flush_dry_run_steps(&result);
@@ -1318,20 +1729,56 @@ impl Owner {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
         }
+        self.open_attempt(&reply, &update);
+        if matches!(update, Update::StillExport)
+            && (!reply.still
+                || reply.local()
+                || reply.tool.is_none()
+                || !self.still_enabled()
+                || self
+                    .turn
+                    .as_mut()
+                    .is_none_or(|turn| std::mem::replace(&mut turn.still_requested, true)))
+        {
+            self.finish_step(
+                reply,
+                None,
+                Ok(ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into())),
+            );
+            return;
+        }
         ControlValidation::normalize(&mut update);
         self.active_command = reply.active_tool();
         let admission = admission::SafetyAdmission {
             review_id: self.status.next_seq - 1,
             repeated: reply.tool.is_some()
-                && gate::acts_on_desktop(&update)
+                && effect(&update).is_actuation()
                 && self.repeats.blocks(&update),
             visual_context: self.last.is_none()
                 || self.dialogue.is_some()
                 || self.client_observation.is_some(),
         };
         let mut work = self.work_for(&reply);
+        let outstanding = self.progress.awaiting_capture();
+        let reconcile = self.reconcile_after.is_some() && effect(&update).is_actuation();
         self.job = Some(Box::pin(async move {
-            let result = admission.decide(&update, &mut work).await;
+            // Internal, non-spatial commands can acquire their own baseline.
+            // Never silently rebind client evidence or frame coordinates.
+            let mut result = async {
+                if reconcile {
+                    work.capture(work.capture_request.clone()).await?;
+                }
+                TextEntryEvidence::with_probe(admission.decide(&update, &mut work)).await
+            }
+            .await;
+            // Settle the previous deferred comparison against this action's
+            // pre-frame. Its post-frame must count only toward the current input.
+            if outstanding
+                && matches!(result, Ok(AdmissionDecision::Allow))
+                && let Err(error) = work.before().await
+            {
+                result = Err(error);
+            }
             (work, Completion::Admitted(reply, update, result))
         }));
     }
@@ -1339,11 +1786,14 @@ impl Owner {
     fn execute(
         &mut self,
         update: Update,
-        reply: Destination,
-        review: Option<(ReviewApproval, ResolvedAction)>,
+        mut reply: Destination,
+        review: Option<(ReviewApproval, ResolvedAction, Option<TextEntryEvidence>)>,
     ) {
-        let (approval, pin) = review.unzip();
-        if !self.permits(&reply.origin) {
+        let (mut approval, mut pin, entry) = match review {
+            Some((approval, pin, entry)) => (Some(approval), Some(pin), entry),
+            None => (None, None, None),
+        };
+        if effect(&update).requires_execution_authority() && !self.permits(&reply.origin) {
             self.finish_step(
                 reply,
                 approval,
@@ -1351,12 +1801,56 @@ impl Owner {
             );
             return;
         }
-        if let Some(error) = self.input_error(&update) {
+        if let Some(error) = self.input_error(&update, false) {
             self.finish_step(reply, approval, Err(error));
             return;
         }
         let entering = self.status.state != Running;
         self.status.state = Running;
+        if effect(&update) == Effect::StillExport {
+            let original = approval.as_mut().and_then(|a| a.still_source.take());
+            if !self.still_enabled()
+                || self.dialogue.as_ref().is_none_or(|d| !d.connected())
+                || (self.config.execution_mode == ExecutionMode::StepConfirm && original.is_none())
+            {
+                self.still_notice = Some((StillExportNotice::Unavailable, Instant::now()));
+                self.finish_step(
+                    reply,
+                    approval,
+                    Ok(ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into())),
+                );
+                return;
+            }
+            let work = self.work();
+            let settings = self.config.screenshots.clone();
+            self.still_notice = Some((StillExportNotice::Saving, Instant::now()));
+            let scene = self.scene();
+            let context = self.hud_context();
+            self.active_command = reply.active_tool();
+            self.job = Some(Box::pin(async move {
+                let result = work.export_still(settings, original, scene, context).await;
+                (
+                    work,
+                    Completion::Submitted(reply, approval, None, Ok(result)),
+                )
+            }));
+            return;
+        }
+        if pin.is_none() && !self.instant_turn {
+            pin = self
+                .attempt
+                .as_ref()
+                .and_then(|a| a.resolved.get().cloned());
+        }
+        let acts = effect(&update).is_actuation();
+        if acts {
+            if let Some(a) = self.attempt.as_ref().filter(|a| a.hold.is_some()) {
+                *a.phase.lock().unwrap() = HoldState::Reserved;
+                self.holding = Some(a.clone());
+                self.release_retry_finished = false;
+            }
+            self.input_use = InputUse::Actuating;
+        }
         if let Some(changes) = canvas::changes(&update) {
             self.annotate(reply, changes, None);
             return;
@@ -1368,10 +1862,15 @@ impl Owner {
         let instant = self.instant_turn;
         // The next review capture can also measure a local key/text action.
         // Always refresh immediately when this input could trigger the halt.
-        let defer = approval.is_some()
-            && reply.tool.is_none()
-            && matches!(update, Update::Ready(Action::Key { .. } | Action::Text(_)))
-            && self.progress.can_defer();
+        work.post_action = reply.options.post_action;
+        work.entry = entry;
+        let managed = work.post_action == PostAction::ClientManaged;
+        let defer = self.progress.can_defer()
+            && !reply.options.return_observation
+            && (managed
+                || (approval.is_some()
+                    && reply.tool.is_none()
+                    && matches!(update, Update::Ready(Action::Key { .. } | Action::Text(_)))));
         let presentation = (entering || instant).then(|| (self.scene(), self.hud_context()));
         let cues = self.feedback();
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
@@ -1386,20 +1885,26 @@ impl Owner {
                 if fragment {
                     return Ok(ack);
                 }
+                let fixed = work.attempt.clone().filter(|a| a.effect == Effect::ExternalInput || a.hold.is_some());
                 let raw_desktop = work.desktop.clone();
-                ActionFeedback::attach(&mut work, cues.clone());
-                let acts = gate::acts_on_desktop(&update);
+                if fixed.is_none() {
+                    ActionFeedback::attach(&mut work, cues.clone());
+                }
                 let is_move = matches!(update, Update::Ready(Action::Move { .. }));
                 let waits = matches!(update, Update::Ready(Action::Wait(_)));
-                let mut before = if acts {
+                let mut before = if acts || fixed.is_some() {
                     Some(work.before().await?)
                 } else {
                     None
                 };
-                let result = work
-                    .execute(update, instant, pin.as_ref(), before.as_mut())
-                    .await?;
-                if instant {
+                let result = if let Some(attempt) = &fixed {
+                    let result = work.fixed_gesture(before.as_ref().unwrap(), attempt).await;
+                    work.last = None;
+                    result?
+                } else {
+                    work.execute(update, instant, pin.as_ref(), before.as_mut()).await?
+                };
+                if instant && fixed.is_none() {
                     work.last = None;
                     return Ok(result);
                 }
@@ -1411,8 +1916,12 @@ impl Owner {
                     return Ok(failure);
                 }
                 if let Some(before) = before {
+                    if fixed.is_some() && matches!(result, ResultMsg::AppliedUnverified { .. }) {
+                        progress = Some(gate::ActionProgress::Compared(false));
+                        return Ok(result);
+                    }
                     if defer && matches!(result, ResultMsg::Executed { .. }) {
-                        progress = Some(gate::ActionProgress::AwaitingCapture(Box::new(before)));
+                        progress = Some(gate::ActionProgress::AwaitingCapture {is_move, before:Box::new(before)});
                         work.last = None;
                         return Ok(result);
                     }
@@ -1421,21 +1930,30 @@ impl Owner {
                     }
                     let already_refreshed = reply.tool.is_none()
                         && work.continuous
-                        && work
-                            .last
-                            .as_ref()
-                            .is_some_and(|after| after.observation_id != before.observation_id);
+                        && matches!(result, ResultMsg::Executed { receipt, .. } if work.last.as_ref().is_some_and(
+                            |after| after.observation_id != before.observation_id
+                                && (!reply.options.return_observation || after.captured_at >= receipt.completed_at)
+                        ));
                     // Verified actions already captured their post-action observation.
                     if !already_refreshed
                         && let ResultMsg::Executed { receipt, .. } = result
                         && let Err(failure) = work.after(receipt).await
                     {
+                        // A missing compulsory sample cannot buy another action.
+                        progress = Some(gate::ActionProgress::Compared(false));
                         return Ok(failure);
                     }
-                    if matches!(result, ResultMsg::Executed { .. } | ResultMsg::Verified(_))
-                        && let Some(after) = &work.last
+                    if matches!(
+                        result,
+                        ResultMsg::Executed { .. }
+                            | ResultMsg::Verified(_)
+                            | ResultMsg::AppliedUnverified { .. }
+                    ) && let Some(after) = &work.last
                         && before.observation_id != after.observation_id
                     {
+                        if reply.options.return_observation && (reply.local() || reply.external) {
+                            reply.post_frame = Some(Box::new(after.clone()));
+                        }
                         let made_progress = gate::progressed_for(is_move, &before, after);
                         progress = Some(gate::ActionProgress::Compared(made_progress));
                     }
@@ -1443,6 +1961,13 @@ impl Owner {
                 Ok(result)
             }
             .await;
+            if reply.external
+                && let Some(frame) = reply.post_frame.take()
+            {
+                reply.inline = crate::host::local::inline_observation(*frame, Default::default())
+                    .await
+                    .map(Box::new);
+            }
             if !fragment {
                 cues.send(HudCueKind::ActionFinished);
             }
@@ -1459,23 +1984,49 @@ impl Owner {
         changes: Vec<OverlayShape>,
         receipt: Option<ResultMsg>,
     ) {
+        let owner = self
+            .remote
+            .inflight
+            .as_ref()
+            .filter(|_| reply.external)
+            .map_or(AnnotationOwner::Session, |m| {
+                AnnotationOwner::Client(m.client)
+            });
         let mut scene = self.scene();
-        let context = self.hud_context();
-        scene.revision += 1;
-        if changes.is_empty() {
+        if self.annotations.as_ref().is_some_and(|layer| {
+            layer.owner != owner || layer.topology_revision != Some(self.topology)
+        }) {
             scene.shapes.clear();
         }
-        scene.shapes.extend(changes);
+        let mut context = self.hud_context();
+        scene.revision += 1;
         let mut work = self.work_for(&reply);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if !scene.shapes.is_empty() {
-                    scene.bounds = work.before().await?.bounds;
+                if changes.is_empty() {
+                    scene.shapes.clear();
+                } else {
+                    canvas::append(&mut scene, changes, &work.before().await?)?;
                 }
-                work.wait(work.overlay.present_hud(scene.clone(), context))
-                    .await?;
-                Ok(scene.shapes)
+                let layer = (!scene.shapes.is_empty()).then(|| {
+                    Arc::new(AnnotationLayer {
+                        owner,
+                        source_observation: work.last.as_ref().and_then(|f| {
+                            Some(crate::desktop::ObservationRef {
+                                surface_id: work.binding.reference.surface_id,
+                                observation_id: f.observation_id.try_into().ok()?,
+                            })
+                        }),
+                        source_bounds: scene.bounds,
+                        topology_revision: Some(work.topology),
+                        shapes: scene.shapes.clone(),
+                        lifecycle: AnnotationLifecycle::UntilCleared,
+                    })
+                });
+                context.annotations = layer.clone();
+                work.wait(work.overlay.present_hud(scene, context)).await?;
+                Ok(layer)
             }
             .await;
             (work, Completion::Annotated(reply, result, receipt))

@@ -23,6 +23,8 @@ mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
+pub use crate::control::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
+pub use crate::surface::tap::FrameTapState;
 pub use fake::{FakeOverlay, NoopOverlay};
 pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
 #[cfg(target_os = "macos")]
@@ -53,6 +55,13 @@ pub fn platform_overlay_with_top_offset(
 pub fn platform_overlay_with_options(
     options: HudOptions,
 ) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    if options.share_annotations && !cfg!(target_os = "windows") {
+        return Err(OverlayError::Unavailable(
+            crate::i18n::I18nCatalog::new(options.locale)
+                .text(crate::i18n::MsgKey::ShareAnnotationsUnavailable)
+                .into(),
+        ));
+    }
     #[cfg(target_os = "linux")]
     if uses_native_wayland(&crate::session::resolve()) {
         #[cfg(feature = "wayland")]
@@ -89,6 +98,37 @@ mod tests {
     use super::*;
     use crate::session::{Control, How, Outcome, Session};
 
+    #[test]
+    fn normalized_rect_uses_signed_layer_bounds_and_only_native_hover() {
+        let bounds = Rect {
+            x: -1920,
+            y: -10,
+            width: 1920,
+            height: 1080,
+        };
+        let shape = NormalizedRect {
+            top_left: NormPoint { x: 0., y: 0. },
+            bottom_right: NormPoint { x: 1., y: 1. },
+        }
+        .resolve(bounds)
+        .unwrap();
+        assert_eq!(shape, OverlayShape::Box { bounds });
+        let layer = AnnotationLayer {
+            owner: AnnotationOwner::Session,
+            source_observation: None,
+            source_bounds: bounds,
+            topology_revision: Some(5),
+            shapes: vec![shape],
+            lifecycle: AnnotationLifecycle::ClearOnHover,
+        };
+        let cursor = Some((-1, 0));
+        assert_eq!(layer.hover_point(None, 5), None);
+        assert_eq!(layer.hover_point(cursor, 6), None);
+        assert_eq!(layer.hover_point(cursor, 5), cursor);
+        assert_eq!(layer.hover_point(Some((0, 0)), 5), None);
+        assert!(!HudContext::default().sharing());
+    }
+
     fn ready(session: Session, backend: Session) -> Outcome {
         Outcome::Ready {
             session,
@@ -121,6 +161,7 @@ mod tests {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudOptions {
+    pub share_annotations: bool,
     /// Physical pixels, including on Retina displays.
     pub top_offset: u32,
     pub scale: Option<f32>,
@@ -128,12 +169,14 @@ pub struct HudOptions {
     pub style: crate::config::HudStyle,
     pub skin: crate::config::SkinId,
     pub locale: crate::i18n::Locale,
+    /// Effective HUD display, independent of the capture monitor.
     pub monitor_id: Option<String>,
 }
 
 impl Default for HudOptions {
     fn default() -> Self {
         Self {
+            share_annotations: false,
             top_offset: DEFAULT_TOP_OFFSET,
             scale: None,
             anchor: crate::config::HudAnchor::default(),
@@ -142,6 +185,15 @@ impl Default for HudOptions {
             locale: crate::i18n::Locale::default(),
             monitor_id: None,
         }
+    }
+}
+
+impl HudOptions {
+    /// Override only HUD placement. Keep the existing display fallback when
+    /// neither the CLI nor the UI configuration selects a HUD monitor.
+    pub fn with_hud_monitor(mut self, monitor: Option<String>) -> Self {
+        self.monitor_id = monitor.or(self.monitor_id);
+        self
     }
 }
 
@@ -154,6 +206,16 @@ pub enum CaptureStrategy {
 
 #[derive(Clone, Debug, Default)]
 pub struct HudContext {
+    pub frame_tap: FrameTapState,
+    /// Retain ownership and lifecycle when presenting a Guide scene.
+    pub annotations: Option<std::sync::Arc<AnnotationLayer>>,
+    /// Presentation-only companion ring. Physical F8 uses pointing_cue.
+    pub pointer_hint: Option<crate::host::PointerHint>,
+    /// Local conversational pointer, excluded from shared annotations.
+    pub pointing_cue: Option<NormPoint>,
+    pub pause_cause: Option<crate::control::PauseCause>,
+    pub error_pause: bool,
+    pub notice: Option<crate::i18n::MsgKey>,
     pub generation_id: u64,
     pub command: Option<std::sync::Arc<str>>,
     pub presentation: HudPresentation,
@@ -175,6 +237,28 @@ pub enum HudPresentation {
 }
 
 impl HudContext {
+    pub fn sharing(&self) -> bool {
+        self.frame_tap == FrameTapState::Sharing
+    }
+
+    /// The Owner expires hints. Never remap a companion ring to another display.
+    pub fn pointing_ring(&self, display: &str, bounds: Rect, topology: u64) -> Option<NormPoint> {
+        if !matches!(self.presentation, HudPresentation::None) {
+            return None;
+        }
+        self.pointing_cue.or_else(|| {
+            self.pointer_hint
+                .as_ref()
+                .filter(|hint| {
+                    hint.display_id == display
+                        && hint.bounds == bounds
+                        && hint.topology_revision == topology
+                        && hint.ttl_ms > 0
+                })
+                .map(|hint| hint.point)
+        })
+    }
+
     pub fn review_target(&self) -> Option<HudTarget> {
         let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             preview: Some(preview),
@@ -275,6 +359,8 @@ enum FaceKind {
 
 struct DrawUpdate<'a> {
     pub canvas: Option<&'a Pixmap>,
+    #[cfg(windows)]
+    pub recording_canvas: Option<&'a Pixmap>,
     pub pill: &'a Pixmap,
     pub panel: Option<(&'a Pixmap, Rect)>,
     pub panel_dirty: bool,
@@ -305,6 +391,9 @@ trait Surfaces {
     fn take_canvas_reset(&mut self) -> bool {
         false
     }
+    fn clean_recording(&self) -> bool {
+        false
+    }
     fn supports_confirmation(&self) -> bool {
         true
     }
@@ -312,9 +401,18 @@ trait Surfaces {
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())
     }
+    fn review_scroll_hit(&mut self, _hit: Option<(u64, Rect)>) {}
+    fn permission_scroll_hit(&mut self, _hit: (u64, Rect)) {
+        self.review_scroll_hit(None);
+    }
+    fn editor_draft(&mut self, _draft: &str, _marked: Option<&native::ImeEdit>) {}
     /// Server-clock barrier for input generated before a changed layout.
     fn presentation_time(&mut self) -> ResultOf<Option<u32>> {
         Ok(None)
+    }
+    /// Finish any asynchronous Pill upload before acknowledging Frame Tap.
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        Err(OverlayError::sharing_unavailable())
     }
     fn capture_strategy(&self) -> ResultOf<CaptureStrategy> {
         Ok(if self.capture_excluded()? {
@@ -337,6 +435,18 @@ trait Surfaces {
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>>;
     fn ui_scale(&self, display: &crate::desktop::MonitorInfo) -> ResultOf<f32> {
         Ok(display.scale_factor as f32)
+    }
+    fn draw_with_annotations(
+        &mut self,
+        update: DrawUpdate<'_>,
+        annotations: Option<&Pixmap>,
+    ) -> ResultOf<()> {
+        if annotations.is_some() {
+            return Err(OverlayError::Unavailable(
+                "Annotation sharing is unavailable".into(),
+            ));
+        }
+        self.draw_update(update)
     }
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
         let _ = (
@@ -514,6 +624,7 @@ pub trait Overlay: Send + Sync {
             TrustedPresentation::AgentPermission { .. } => scene.pill = PillState::Running,
         }
         scene.shapes.clear();
+        context.annotations = None;
         context.presentation = HudPresentation::Trusted(card);
         present_exclusive(self, scene, context)
     }
@@ -546,6 +657,20 @@ pub trait Overlay: Send + Sync {
     }
     fn is_visible_surface(&self) -> bool {
         self.supports_confirmation()
+    }
+    /// Revoke outstanding transport writes as soon as the indicator disappears.
+    fn bind_frame_tap(&self, _connection: crate::surface::LocalConnection) {}
+    /// Acknowledge Sharing only once a persistent indicator is visible.
+    /// Failure or loss of visibility must prevent further tap delivery.
+    fn set_frame_tap(&self, state: FrameTapState) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async move {
+            if state == FrameTapState::Sharing {
+                return Err(OverlayError::Unavailable(
+                    "Sharing indicator unavailable".into(),
+                ));
+            }
+            Ok(())
+        })
     }
     fn toggle_quick_panel(&self) {}
 
@@ -633,6 +758,51 @@ pub enum OverlayShape {
     Label { at: NormPoint, text: String },
 }
 
+/// Inclusive normalized pixel centers. Resolve once against the original
+/// annotation bounds so the existing desktop-pixel Box survives rebasing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalizedRect {
+    pub top_left: NormPoint,
+    pub bottom_right: NormPoint,
+}
+
+impl NormalizedRect {
+    pub fn resolve(self, source: Rect) -> Result<OverlayShape, crate::desktop::DesktopError> {
+        let (x, y) = self.top_left.to_pixel(source)?;
+        let (right, bottom) = self.bottom_right.to_pixel(source)?;
+        if self.top_left.x >= self.bottom_right.x || self.top_left.y >= self.bottom_right.y {
+            return Err(crate::desktop::DesktopError::InvalidInput(
+                "annotation rectangle".into(),
+            ));
+        }
+        Ok(OverlayShape::Box {
+            bounds: Rect {
+                x,
+                y,
+                width: right.abs_diff(x) + 1,
+                height: bottom.abs_diff(y) + 1,
+            },
+        })
+    }
+}
+
+impl AnnotationLayer {
+    /// Only a verified native cursor can trigger a shape hit test. A cue or
+    /// last commanded position is never an acceptable substitute.
+    pub fn hover_point(
+        &self,
+        native_cursor: Option<(i32, i32)>,
+        topology: u64,
+    ) -> Option<(i32, i32)> {
+        native_cursor.filter(|&(x, y)| {
+            self.lifecycle == AnnotationLifecycle::ClearOnHover
+                && self.topology_revision == Some(topology)
+                && self.source_bounds.contains(x, y)
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PillState {
     Ready,
@@ -646,6 +816,7 @@ pub enum PillState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewAction {
+    StillExport,
     Move,
     Click {
         button: crate::desktop::MouseButton,
@@ -707,6 +878,7 @@ impl ReviewDetails {
             return target.to_owned();
         }
         match &self.action {
+            ReviewAction::StillExport => "Save screenshot".into(),
             ReviewAction::Move => "Move pointer".into(),
             ReviewAction::Click { count: 2, .. } => "Double click".into(),
             ReviewAction::Click {

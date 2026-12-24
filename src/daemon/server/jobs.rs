@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    control::CommandOutcome,
-    desktop::{InputKind, InputSource, Rect},
+    control::{CommandOutcome, PauseCause},
+    desktop::Rect,
     overlay::{HudContext, OverlayEvent, PillState, Scene, TrustedPresentation},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,24 +197,37 @@ impl DaemonServer {
             let follow = server.follow(id, adapter);
             tokio::pin!(follow);
             if let Some(mut events) = events {
-                loop {
+                let mut failure = None;
+                let cause = loop {
                     tokio::select! {
                         biased;
                         _ = &mut follow => return,
                         input = events.next() => match input {
-                            Some(Ok(event)) if event.source == InputSource::Physical
-                                && matches!(&event.kind, InputKind::Key { key, pressed: true } if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")) => break,
-                            Some(Ok(_)) => continue,
-                            Some(Err(e)) => {
-                                tracing::warn!(%e, "Uplink input monitoring failed");
-                                break;
+                            Some(Ok(event)) if event.is_interrupting_escape(server.control().interrupt_on_external_input) => {
+                                break if event.source == crate::desktop::InputSource::Physical {
+                                    PauseCause::PhysicalTakeover
+                                } else {
+                                    PauseCause::ExternalInput
+                                };
                             }
-                            None => break,
+                            Some(Ok(_)) => continue,
+                            Some(Err(_)) => {
+                                failure = Some("monitor_error");
+                                break PauseCause::MonitorLost;
+                            }
+                            None => {
+                                failure = Some("monitor_closed");
+                                break PauseCause::MonitorLost;
+                            }
                         }
                     }
-                }
-                if let Err(e) = server.control().pause().await {
-                    tracing::error!(%e, "Failed to pause active uplink");
+                };
+                // Only the owner counts Escape edges, even if both subscriptions fire.
+                let settled = server.control().pause_for(cause).await;
+                if let Some(kind) = failure {
+                    tracing::warn!(kind, paused = settled.is_ok(), "uplink_monitor_failed");
+                } else if settled.is_err() {
+                    tracing::error!("uplink_pause_failed");
                 }
             }
             follow.await;
