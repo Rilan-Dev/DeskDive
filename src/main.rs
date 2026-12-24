@@ -1618,7 +1618,7 @@ fn main() -> ExitCode {
                         serde_json::json!({"ok":false,"error":code.name(),"detail":e.to_string()})
                     );
                 }
-                eprintln!("DeskDive: {e}");
+                let _ = writeln!(io::stderr(), "DeskDive: {e}");
             }
             code.into()
         }
