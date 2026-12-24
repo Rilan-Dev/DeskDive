@@ -156,11 +156,55 @@ struct Shared {
     notice_hidden: Arc<std::sync::atomic::AtomicBool>,
     tap_connection: Arc<Mutex<Option<crate::surface::LocalConnection>>>,
     slot: PresentationSlot,
-    trusted: Arc<Mutex<Option<TrustedPresentation>>>,
+    trusted: Arc<Mutex<TrustedSlot>>,
     minimum_generation: Arc<AtomicU64>,
     feedback: Arc<Mutex<FeedbackInbox>>,
     trail: Arc<Mutex<MotionTrail>>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
+}
+
+#[derive(Default)]
+struct TrustedSlot {
+    active: Option<TrustedPresentation>,
+    // Keep the last interval for hook events delivered after dismissal.
+    review: Option<ReviewInterval>,
+}
+
+struct ReviewInterval {
+    id: (u64, u64),
+    opened: Instant,
+    closed: Option<Instant>,
+}
+
+impl TrustedSlot {
+    fn set(&mut self, card: Option<TrustedPresentation>) {
+        let now = Instant::now();
+        if let Some(TrustedPresentation::DesktopReview { prompt, .. }) = &card {
+            let id = (prompt.review_id, prompt.presentation_id);
+            if !self
+                .review
+                .as_ref()
+                .is_some_and(|r| r.id == id && r.closed.is_none())
+            {
+                self.review = Some(ReviewInterval {
+                    id,
+                    opened: now,
+                    closed: None,
+                });
+            }
+        } else if let Some(review) = &mut self.review {
+            review.closed.get_or_insert(now);
+        }
+        self.active = card;
+    }
+
+    fn review_visible_at(&self, prompt: &ReviewPrompt, at: Instant) -> bool {
+        self.review.as_ref().is_some_and(|r| {
+            r.id == (prompt.review_id, prompt.presentation_id)
+                && at >= r.opened
+                && r.closed.is_none_or(|end| at < end)
+        })
+    }
 }
 
 impl Shared {
@@ -432,7 +476,15 @@ impl Overlay for NativeOverlay {
     }
 
     fn active_trusted(&self) -> Option<TrustedPresentation> {
-        self.shared.trusted.lock().unwrap().clone()
+        self.shared.trusted.lock().unwrap().active.clone()
+    }
+
+    fn review_visible_at(&self, review: &ReviewPrompt, at: Instant) -> bool {
+        self.shared
+            .trusted
+            .lock()
+            .unwrap()
+            .review_visible_at(review, at)
     }
 
     fn clear_trusted(&self, presentation_id: u64) -> BoxFuture<'_, ResultOf<()>> {
@@ -792,10 +844,14 @@ impl<S: Surfaces> Hud<S> {
             }
             return Err(error);
         }
-        *self.shared.trusted.lock().unwrap() = match &self.context.presentation {
-            HudPresentation::Trusted(card) => Some(card.clone()),
-            _ => None,
-        };
+        self.shared
+            .trusted
+            .lock()
+            .unwrap()
+            .set(match &self.context.presentation {
+                HudPresentation::Trusted(card) => Some(card.clone()),
+                _ => None,
+            });
         Ok(())
     }
 
@@ -959,7 +1015,7 @@ impl<S: Surfaces> Hud<S> {
                 {
                     let was_agent = matches!(card, TrustedPresentation::AgentPermission { .. });
                     self.context.presentation = HudPresentation::None;
-                    *self.shared.trusted.lock().unwrap() = None;
+                    self.shared.trusted.lock().unwrap().set(None);
                     self.shared.slot.dismiss(None);
                     if let Some(mut scene) = self.scene.clone() {
                         if matches!(scene.pill, PillState::Reviewing(_)) || was_agent {
@@ -994,7 +1050,7 @@ impl<S: Surfaces> Hud<S> {
                 }
                 let scene = self.bind_scene(scene, context);
                 self.present(scene, true)?;
-                *self.shared.trusted.lock().unwrap() = None;
+                self.shared.trusted.lock().unwrap().set(None);
                 self.shared.slot.dismiss(None);
                 Ok(())
             }
@@ -1141,6 +1197,9 @@ impl<S: Surfaces> Hud<S> {
                 self.confirm_armed_at = Some(until);
                 self.confirm_presented_time = self.pill_presented_time;
             }
+            #[cfg(windows)]
+            self.windows
+                .review_button(next.review.and(next.confirm).map(|(local, _)| local));
             self.displayed = Some(next);
         }
         self.set_focus(self.desired_editing)?;

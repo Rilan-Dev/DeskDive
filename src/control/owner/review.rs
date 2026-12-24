@@ -55,12 +55,18 @@ pub(super) struct Pending {
     options: SubmitOptions,
     pub(super) withdrawn: bool,
     /// Reserved for the interval between physical acceptance and dispatch.
-    rechecking: bool,
+    accepted_by: Option<ReviewOrigin>,
 }
 
 impl Pending {
     pub(super) fn rechecking(&self) -> bool {
-        self.rechecking
+        self.accepted_by.is_some()
+    }
+
+    pub(super) fn hud_click(&self) -> bool {
+        self.accepted_by == Some(ReviewOrigin::PhysicalHud)
+            && !self.withdrawn
+            && Instant::now() < self.prompt.deadline
     }
 
     pub(super) fn withdraw(&mut self, id: Option<&str>) -> bool {
@@ -214,7 +220,7 @@ impl Owner {
             grant: reply.grant.take(),
             options: reply.options,
             withdrawn: false,
-            rechecking: false,
+            accepted_by: None,
         });
         let mut scene = self.scene();
         let context = self.hud_context();
@@ -365,7 +371,7 @@ impl Owner {
         scene.pill = PillState::Running;
         let context = self.hud_context();
         self.motion.clear();
-        self.pending.as_mut().unwrap().rechecking = true;
+        self.pending.as_mut().unwrap().accepted_by = Some(origin);
         self.job = Some(Box::pin(async move {
             let result = async {
                 let Some(before) = work

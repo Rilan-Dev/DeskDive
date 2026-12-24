@@ -8495,6 +8495,66 @@ mod m1 {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn step_confirm_pointer_travel_does_not_cancel_the_approved_click() {
+        let io = Arc::new(Harness::default());
+        let c = io
+            .start_with_config(ControlConfig {
+                execution_mode: ExecutionMode::StepConfirm,
+                ..settings()
+            })
+            .await;
+        let id = review(&c, click(1)).await;
+        let mut outcomes = c.review_outcomes();
+        io.retain_card.store(true, Ordering::Relaxed);
+        io.physical(InputKind::Motion { dx: 250., dy: 40. });
+        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+        io.stall_capture.store(true, Ordering::Relaxed);
+        io.confirm(id);
+        until_logged(&io, "capturing").await;
+        io.physical(InputKind::Motion { dx: 7., dy: 0. });
+        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+        io.retain_card.store(false, Ordering::Relaxed);
+        io.stall_capture.store(false, Ordering::Relaxed);
+        io.resume_capture.notify_one();
+        let (review_id, outcome) = timeout(Duration::from_secs(4), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(review_id, id);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(!io.applied.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn step_confirm_motion_resumes_when_the_clicked_card_retires() {
+        let io = Arc::new(Harness::default());
+        let c = io
+            .start_with_config(ControlConfig {
+                execution_mode: ExecutionMode::StepConfirm,
+                ..settings()
+            })
+            .await;
+        let id = review(&c, click(1)).await;
+        io.retain_card.store(true, Ordering::Relaxed);
+        io.stall_capture.store(true, Ordering::Relaxed);
+        io.confirm(id);
+        until_logged(&io, "capturing").await;
+        let motion = |dx| io.physical(InputKind::Motion { dx, dy: 0. });
+        motion(7.);
+        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+        io.retain_card.store(false, Ordering::Relaxed);
+        motion(6.);
+        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+        motion(1.);
+        assert_eq!(
+            until_state(&c, SessionState::Paused).await.pause_cause,
+            Some(PauseCause::PhysicalTakeover)
+        );
+        io.resume_capture.notify_one();
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn motion_restarts_at_review_acceptance_even_with_the_card_visible() {
         let io = Arc::new(Harness::default());
         let c = io.start_with_config(settings()).await;

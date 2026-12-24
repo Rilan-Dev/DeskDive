@@ -970,6 +970,30 @@ fn review_state() -> PillState {
     })
 }
 
+#[tokio::test(start_paused = true)]
+async fn queued_review_motion_uses_the_original_card_interval() {
+    let PillState::Reviewing(mut prompt) = review_state() else {
+        unreachable!()
+    };
+    let mut slot = TrustedSlot::default();
+    let card = TrustedPresentation::DesktopReview {
+        prompt: prompt.clone(),
+        preview: None,
+    };
+    slot.set(Some(card.clone()));
+    let during = Instant::now();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    slot.set(Some(card));
+    slot.set(None);
+    let after = Instant::now();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    slot.set(None);
+    assert!(slot.review_visible_at(&prompt, during));
+    assert!(!slot.review_visible_at(&prompt, after));
+    prompt.presentation_id += 1;
+    assert!(!slot.review_visible_at(&prompt, during));
+}
+
 #[test]
 fn audit_queued_stop_precedes_dpi_redraw() {
     let mut hud = live_hud();

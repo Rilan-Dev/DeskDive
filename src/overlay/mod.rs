@@ -401,6 +401,8 @@ trait Surfaces {
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())
     }
+    #[cfg(windows)]
+    fn review_button(&mut self, _button: Option<Rect>) {}
     fn review_scroll_hit(&mut self, _hit: Option<(u64, Rect)>) {}
     fn permission_scroll_hit(&mut self, _hit: (u64, Rect)) {
         self.review_scroll_hit(None);
@@ -599,6 +601,12 @@ pub trait Overlay: Send + Sync {
 
     fn active_trusted(&self) -> Option<TrustedPresentation> {
         None
+    }
+
+    /// Native surfaces can also identify input queued before the card closed.
+    fn review_visible_at(&self, review: &ReviewPrompt, _at: Instant) -> bool {
+        matches!(self.active_trusted(), Some(TrustedPresentation::DesktopReview { prompt, .. })
+            if prompt.review_id == review.review_id && prompt.presentation_id == review.presentation_id)
     }
 
     /// Queued surfaces carry the ticket to the thread that performs the draw.

@@ -453,14 +453,21 @@ impl Owner {
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { .. } => {
-                if running
-                    && (self.pending.as_ref().is_some_and(Pending::rechecking)
-                        || self.overlay.active_trusted().is_none())
-                {
-                    self.motion.exceeds(event, self.config.deadband_px)
-                } else {
+                // A Step Confirm click can finish before the HUD retires the card.
+                // Discard physical motion sampled during that exact review, even if queued.
+                if !running || (self.pending.is_none() && self.overlay.active_trusted().is_some()) {
                     self.motion.clear();
                     false
+                } else if physical
+                    && self.config.execution_mode == ExecutionMode::StepConfirm
+                    && let Some(pending) = &self.pending
+                    && pending.hud_click()
+                    && self.overlay.review_visible_at(&pending.prompt, event.at)
+                {
+                    self.motion.physical = MotionRing::default();
+                    false
+                } else {
+                    self.motion.exceeds(event, self.config.deadband_px)
                 }
             }
             InputKind::Button {
