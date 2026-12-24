@@ -16,6 +16,7 @@ fn closed_stderr_preserves_the_config_exit_code_and_json_error() {
             .args(json.then_some("--json"))
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
+            .env_remove("DESKDIVE_SESSION")
             .stderr(writer)
             .output()
             .unwrap();
