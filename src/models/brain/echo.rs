@@ -8,6 +8,15 @@ const VOICE_HOLD: Duration = Duration::from_millis(400);
 const SILENCE_POWER: f64 = 64.0 * 64.0;
 const MAX_CHUNKS: usize = 1024;
 
+// Keep the upstream default unless an explicit, bounded experiment is enabled.
+fn barge_in_ratio() -> f64 {
+    std::env::var("DESKDIVE_BARGE_IN_RMS_RATIO")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && (1.0..=2.0).contains(value))
+        .unwrap_or(1.5)
+}
+
 #[derive(Default)]
 pub(in crate::models) struct EchoGate {
     playback: VecDeque<Chunk>,
@@ -78,7 +87,13 @@ impl EchoGate {
         }
         // Require a distinct near-end signal (1.5x speaker RMS) during playback.
         // The server must still signal speech before we emit a barge-in.
-        if power(pcm) > speaker * 2.25 {
+        let microphone = power(pcm);
+        let ratio = barge_in_ratio();
+        let accepted = microphone > speaker * ratio * ratio;
+        if std::env::var_os("DESKDIVE_BARGE_IN_DIAGNOSTICS").is_some() {
+            tracing::trace!(microphone_rms = microphone.sqrt(), speaker_rms = speaker.sqrt(), ratio, accepted, "barge-in gate");
+        }
+        if accepted {
             self.voice_until = Some(now + VOICE_HOLD);
             return true;
         }
