@@ -264,6 +264,14 @@ fn terminal_matrix() {
                                 };
                                 assert_eq!(t(title), expected);
                             }
+                            if locale == Locale::Tr {
+                                let expected = if style == 2 {
+                                    ["Canli", "Modeller", "Etkinlik", "Sistem"][i]
+                                } else {
+                                    ["Canlı", "Modeller", "Etkinlik", "Sistem"][i]
+                                };
+                                assert_eq!(t(title), expected);
+                            }
                         }
                         let item = format!("{} {}", i + 1, t(title));
                         assert!(header.contains(&item), "{text}");
@@ -334,11 +342,11 @@ fn terminal_matrix() {
             }
         }
     }
-    assert_eq!(counts, [96; 3]);
-    assert_eq!(breakpoints, [64; 3]);
+    assert_eq!(counts, [108; 3]);
+    assert_eq!(breakpoints, [72; 3]);
     assert_eq!(
         counts.iter().sum::<usize>() + breakpoints.iter().sum::<usize>(),
-        480
+        540
     );
 }
 
@@ -1049,7 +1057,7 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         w.locale = Locale::En;
         if preset == Preset::Skip {
             w.handle(End);
-            assert_eq!(w.locale, Locale::De);
+            assert_eq!(w.locale, Locale::Tr);
         }
         w.presets = vec![preset.clone()];
         w.handle(Enter);
@@ -1484,6 +1492,8 @@ fn wizard_title_fits_60x24_across_all_locales() {
                         (Locale::Ru, false) => "Русский",
                         (Locale::De, true) => "German",
                         (Locale::De, false) => "Deutsch",
+                        (Locale::Tr, true) => "Turkish",
+                        (Locale::Tr, false) => "Türkçe",
                         (_, true) => locale.ascii_name(),
                         (_, false) => locale.native_name(),
                     };
@@ -1661,5 +1671,82 @@ fn wizard_accepts_pasted_api_key_in_edit_and_browse_modes() {
             expected
         );
         assert!(!fs::read_to_string(&path).unwrap().contains(expected));
+    }
+}
+
+#[test]
+fn turkish_wizard_and_tui_views_fit_all_widths_and_ascii_mode() {
+    let tr = Locale::from_tag("tr").expect("Turkish locale tag 'tr' must be supported");
+    let c = I18nCatalog::new(tr);
+
+    for ascii in [false, true] {
+        let title = if ascii {
+            c.ascii_text(MsgKey::SetupTitle)
+        } else {
+            c.text(MsgKey::SetupTitle)
+        };
+        for step in [Step::Language, Step::Model, Step::Mode] {
+            let mut w = Wizard::default();
+            w.step = step;
+            w.locale = tr;
+            w.display.ascii = ascii;
+            let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
+            term.draw(|f| w.render(f, "")).unwrap();
+            let text = screen(&term);
+            assert!(text.contains(title), "tr {step:?} truncated title:\n{text}");
+            if ascii {
+                assert!(
+                    text.lines()
+                        .all(|line| line.bytes().all(|b| (0x20..=0x7e).contains(&b))),
+                    "non-ASCII in Turkish wizard:\n{text}"
+                );
+            }
+            if step == Step::Language {
+                let expected = if ascii { "Turkish" } else { "Türkçe" };
+                assert!(text.contains(&format!("> {expected}")), "{text}");
+            }
+        }
+    }
+
+    let (_dir, _path, mut app) = fixture(
+        "[providers.shared]\nkind='openai-compat'\nendpoint='http://127.0.0.1:18999/v1'\napi_key_env='DESKDIVE_TUI_SUITE_MISSING'\n",
+    );
+    app.settings.locale = tr;
+    for ascii in [false, true] {
+        app.display.ascii = ascii;
+        let t = |k| if ascii { c.ascii_text(k) } else { c.text(k) };
+        for tab in Tab::ALL {
+            app.tab = tab;
+            for (w, h) in [(120, 32), (80, 24), (79, 24), (60, 24)] {
+                let text = draw(&app, w, h);
+                let header = text.lines().next().unwrap();
+                let titles = if w < 80 {
+                    [
+                        MsgKey::TabLiveCompact,
+                        MsgKey::TabModelsCompact,
+                        MsgKey::TabActivityCompact,
+                        MsgKey::TabSystemCompact,
+                    ]
+                } else {
+                    [
+                        MsgKey::TabLive,
+                        MsgKey::TabModels,
+                        MsgKey::TabActivity,
+                        MsgKey::TabSystem,
+                    ]
+                };
+                for (i, title) in titles.into_iter().enumerate() {
+                    let item = format!("{} {}", i + 1, t(title));
+                    assert!(header.contains(&item), "{w}x{h}\n{text}");
+                }
+                if ascii {
+                    assert!(
+                        text.lines()
+                            .all(|line| line.bytes().all(|b| (0x20..=0x7e).contains(&b))),
+                        "non-ASCII in Turkish TUI {tab:?} {w}x{h}:\n{text}"
+                    );
+                }
+            }
+        }
     }
 }

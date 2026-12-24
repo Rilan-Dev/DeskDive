@@ -567,7 +567,7 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    for locale in [Locale::ZhCn, Locale::Ru, Locale::De] {
+    for locale in [Locale::ZhCn, Locale::Ru, Locale::De, Locale::Tr] {
         std::fs::write(
             &file,
             format!("version=1\n[routing]\n[ui]\nlocale='{}'\n", locale.tag()),
@@ -2955,7 +2955,7 @@ async fn record_commands_share_the_ipc_contract_and_localize_only_human_output()
             serde_json::json!({"recording":status})
         );
     }
-    for locale in [Locale::ZhCn, Locale::Ru, Locale::De] {
+    for locale in [Locale::ZhCn, Locale::Ru, Locale::De, Locale::Tr] {
         let output = ipc_command(
             "record",
             &["status", "--locale", locale.tag()],
