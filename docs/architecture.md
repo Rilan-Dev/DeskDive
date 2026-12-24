@@ -54,6 +54,7 @@ flowchart TB
 
 3. **Unified execution lineage, policy, and control (`src/control/`)**
    `Owner`, `Authority`, `PolicyGate`, and `Motion` track every step from `ProposalOrigin` and `StepRef` through `EvidenceRefs` (`EntryEvidenceRef` closed enums) and a 5-state `DispatchDisposition` (`not_dispatched`, `already_satisfied`, `dispatched`, `partial`, `uncertain`) separate from adapter receipt, application settlement, and post-action verification.
+   - [Execution modes and pacing](configuration.md#execution-modes-pacing-hold-and-hud-settings) control when steps need confirmation and how quickly the pointer moves.
    - `PolicyGate` evaluates `[policy]` rules (plus optional supervised `[policy.external]` evaluator) and `require_verified_non_protected_entry` precedence before actuation while leaving cleanup and key release unblocked.
    - `Bounded Hold` (`Reserved -> Pressing -> Held -> Releasing -> Released / ReleasePending`) limits held input duration (`[control] max_hold_ms`, default `250`, hard max `1000`) and guarantees unconditional release.
    - `Soft Preemption` distinguishes `Superseded` (`committed_redirect`, `scene_invalidated`) from `Paused` (`PauseId` bracketing) so committed redirects keep deadlines and progress guards without inventing a physical pause.

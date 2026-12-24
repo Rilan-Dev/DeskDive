@@ -74,16 +74,23 @@ Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you exp
 
 ## Execution modes, pacing, Hold, and HUD settings
 
-Under `[control]`:
-- `execution_mode`:
-  - `"standard"` (default) runs routine actions directly and pauses risky actions at the local `Confirm` card.
-  - `"step_confirm"` requires local confirmation before each desktop action and each still export.
-  - `"dry_run"` plans and reports actions without touching the desktop (`executed = false`).
-  - `"guide"` draws annotations and guidance with zero desktop input execution.
-- `pacing`:
-  - `"quick"`: minimal pause before clicking.
-  - `"standard"` (default): balanced human-readable motion.
-  - `"calm"`: adds a `300 ms` pre-click guard; user pointer movement past the guard threshold (`3 px` observed on 2x macOS) cancels the click cleanly.
+Under `[control]`, choose one execution mode and one pacing setting. Both default to `"standard"`.
+
+| Execution mode in TOML | Setup wizard | Behavior |
+| --- | --- | --- |
+| `execution_mode = "standard"` | Standard | Runs routine actions directly and asks for local confirmation before risky steps. |
+| `execution_mode = "step_confirm"` | Confirm each step | Requires local confirmation before each desktop action and each still export. Observation and annotation do not require confirmation. |
+| `execution_mode = "dry_run"` | Dry run | Previews planned actions without executing them (`executed = false`). |
+| `execution_mode = "guide"` | Guide | Allows observation and on-screen annotations while blocking desktop input. |
+
+| Pacing in TOML | Setup wizard | Behavior |
+| --- | --- | --- |
+| `pacing = "calm"` | Calm | Slows pointer movement and waits 300 ms before clicking. The click is cancelled if the pointer is at least 3 pixels from the target. |
+| `pacing = "standard"` | Standard | Uses the default pointer speed and pre-click pause. |
+| `pacing = "fast"` | Fast | Speeds up pointer movement and shortens the pre-click pause. |
+
+Other `[control]` settings include the following.
+
 - `max_hold_ms`: default `250`, allowed range `1` to `1000`. Bounds any `Bounded Hold` gesture before unconditional release.
 - `unknown_text_focus`: `"block"` (default) or `"confirm"`. On macOS, `"confirm"` allows a named single-operation approval prompt only when both accessibility queries return `kAXErrorNoValue` (`-25212`) for the same stable foreground application and window. Secure input, secure fields, and query errors always block.
 - `interrupt_on_external_input`: `false` by default. When enabled, external injected input may pause or trigger double-Escape, never approve confirmations, send F8 pointing, or restore monitor health.
