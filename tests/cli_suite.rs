@@ -499,6 +499,53 @@ fn doctor_checks_only_selected_local_workers_and_their_gpu() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn doctor_reports_a_worker_version_mismatch_before_missing_packages() {
+    // Use the installed interpreter for the worker that requires a different
+    // minor version. No venv creation, pip, GPU or model packages are needed.
+    let identify = "import sys; print(sys.executable); print(sys.version_info.minor)";
+    let mut interpreter = Command::new("python3");
+    let output = match interpreter.args(["-I", "-S", "-c", identify]).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => result.unwrap(),
+    };
+    assert!(output.status.success());
+    let info = String::from_utf8(output.stdout).unwrap();
+    let (python, minor) = info.trim_end().rsplit_once('\n').unwrap();
+    let (worker, required, endpoint) = if minor == "13" {
+        ("vlx", "3.12", "http://127.0.0.1:1/v1/systemone")
+    } else {
+        ("dexter", "3.13", "ws://127.0.0.1:1/ws")
+    };
+    let home = tempfile::tempdir().unwrap();
+    let directory = format!("engine/{worker}/.venv");
+    let bin = home.path().join(&directory).join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(python, bin.join("python")).unwrap();
+    let file = home.path().join("worker.toml");
+    let config = format!("version=1\n[providers.local]\nkind='{worker}'\nendpoint='{endpoint}'\n");
+    std::fs::write(&file, config).unwrap();
+    let mut cmd = management(home.path(), &["doctor", "--all-routes"]);
+    cmd.arg("--config")
+        .arg(file)
+        .current_dir(home.path())
+        .env("PATH", home.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION");
+    let report = json_result(cmd, 0);
+    let result = check(&report, &directory);
+    let detail = result["detail"].as_str().unwrap();
+    let fix = result["fix"].as_str().unwrap();
+    let steps = report["next_steps"].as_array().unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(detail.contains("version mismatch"), "{detail}");
+    let rebuild = format!("Move {directory} aside, then run python{required} -m venv {directory}");
+    assert!(fix.starts_with(&rebuild), "{fix}");
+    assert!(steps.contains(&result["fix"]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
     use deskdive::i18n::{I18nCatalog, Locale, MsgKey::*};
     let home = tempfile::tempdir().unwrap();
