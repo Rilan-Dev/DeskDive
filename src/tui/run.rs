@@ -284,14 +284,20 @@ impl Console {
     }
     pub fn paste(&mut self, text: &str) {
         if let Some(draft) = self.uplink.as_mut().and_then(|job| job.draft.as_mut()) {
-            draft.insert(text);
+            draft.paste(text);
             return;
         }
         match self.tab {
-            Tab::Models => self.models.paste(text),
+            Tab::Models => {
+                if self.models.paste(text) {
+                    self.notice = None;
+                }
+            }
             Tab::System => {
-                if let Some(editor) = &mut self.system.editing {
-                    editor.insert(text)
+                if let Some(editor) = &mut self.system.editing
+                    && editor.paste(text)
+                {
+                    self.notice = None;
                 }
             }
             _ => {}
@@ -1129,9 +1135,32 @@ fn input() -> tokio::sync::mpsc::Receiver<io::Result<Event>> {
     });
     rx
 }
-fn key(
+fn is_cmd_paste(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::SUPER)
+        && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(code, Char('v' | 'V'))
+}
+#[cfg(target_os = "macos")]
+fn read_clipboard() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/pbpaste")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+}
+#[cfg(not(target_os = "macos"))]
+fn read_clipboard() -> Option<String> {
+    None
+}
+fn key_with_clipboard(
     event: Event,
     paste: impl FnOnce(&str),
+    clipboard: impl FnOnce() -> Option<String>,
 ) -> Result<Option<KeyCode>, crate::cli::ExitStatusCode> {
     if let Event::Paste(value) = event {
         paste(&value);
@@ -1143,9 +1172,21 @@ fn key(
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c') {
             return Err(crate::cli::ExitStatusCode::SigInt);
         }
+        if is_cmd_paste(k.code, k.modifiers) {
+            if let Some(value) = clipboard() {
+                paste(&value);
+            }
+            return Ok(None);
+        }
         return Ok(Some(k.code));
     }
     Ok(None)
+}
+fn key(
+    event: Event,
+    paste: impl FnOnce(&str),
+) -> Result<Option<KeyCode>, crate::cli::ExitStatusCode> {
+    key_with_clipboard(event, paste, read_clipboard)
 }
 
 pub async fn run(
@@ -1371,4 +1412,53 @@ async fn probe_subprocess_passes_only_route_selectors_and_decodes_failure_latenc
         page.notice.contains("17 ms") && page.notice.contains(app.ui().text(K::ProbeAuthRequired))
     );
     assert!(!page.notice.contains("untrusted"));
+}
+
+#[cfg(test)]
+#[test]
+fn key_dispatches_paste_and_cmd_v_without_typing_v() {
+    use crossterm::event::KeyEvent;
+
+    let mut pasted = Vec::new();
+    assert_eq!(
+        key_with_clipboard(
+            Event::Paste("bracketed\r".into()),
+            |s| pasted.push(s.to_owned()),
+            || panic!("Event::Paste must not read clipboard"),
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        key_with_clipboard(
+            Event::Key(KeyEvent::new(Char('v'), KeyModifiers::SUPER)),
+            |s| pasted.push(s.to_owned()),
+            || Some("cmd-v-clipboard\r\n".into()),
+        ),
+        Ok(None)
+    );
+    assert_eq!(pasted, vec!["bracketed\r", "cmd-v-clipboard\r\n"]);
+    assert_eq!(
+        key_with_clipboard(
+            Event::Key(KeyEvent::new(Char('v'), KeyModifiers::NONE)),
+            |_| panic!("plain 'v' must not trigger paste"),
+            || panic!("plain 'v' must not read clipboard"),
+        ),
+        Ok(Some(Char('v')))
+    );
+    assert_eq!(
+        key_with_clipboard(
+            Event::Key(KeyEvent::new(Char('@'), KeyModifiers::ALT)),
+            |_| panic!("Alt/Option character must not trigger paste"),
+            || panic!("Alt/Option character must not read clipboard"),
+        ),
+        Ok(Some(Char('@')))
+    );
+    assert_eq!(
+        key_with_clipboard(
+            Event::Key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL)),
+            |_| panic!("Ctrl+C must not trigger paste"),
+            || panic!("Ctrl+C must not read clipboard"),
+        ),
+        Err(crate::cli::ExitStatusCode::SigInt)
+    );
 }
