@@ -1,4 +1,7 @@
+mod remote;
 mod token;
+
+pub(super) use remote::Remote;
 
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
@@ -40,11 +43,12 @@ async fn signals(bus: &Connection, interface: &str, member: &str) -> zbus::Resul
 async fn request(
     bus: &Connection,
     responses: &mut MessageStream,
+    interface: &str,
     method: &str,
     body: &(impl Serialize + zbus::DynamicType),
 ) -> Result<Properties, DesktopError> {
     let reply = bus
-        .call_method(Some(SERVICE), ROOT, Some(CAST), method, body)
+        .call_method(Some(SERVICE), ROOT, Some(interface), method, body)
         .await
         .map_err(|e| {
             if method == "CreateSession" {
@@ -73,6 +77,7 @@ async fn request(
 }
 
 struct Source {
+    node: u32,
     target: String,
     id: String,
     position: Option<(i32, i32)>,
@@ -114,6 +119,7 @@ impl Source {
                 .map_err(failed)
         };
         Ok(Self {
+            node,
             target: serial
                 .map(|s| format!("target-object={s}"))
                 .unwrap_or_else(|| format!("path={node}")),
@@ -199,6 +205,7 @@ struct Grant {
     closed: MessageStream,
     source: Source,
     remote: OwnedFd,
+    input: Option<Remote>,
 }
 
 async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError> {
@@ -209,34 +216,22 @@ async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError>
     let closed = signals(&bus, SESSION, "Closed")
         .await
         .map_err(unavailable)?;
-    let token = || Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()));
-    let options = HashMap::from([("handle_token", token()), ("session_handle_token", token())]);
-    let mut created = request(&bus, &mut responses, "CreateSession", &options).await?;
-    // The portal returns a string here, but subsequent calls require 'o'.
-    let value = created
-        .remove("session_handle")
-        .ok_or_else(|| failed("missing session handle"))?;
-    let path =
-        OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
-    let mut options = HashMap::from([
-        ("handle_token", token()),
-        ("types", Variant::from(1u32)),
-        ("multiple", Variant::from(false)),
-    ]);
-    // Selection tokens are single-use. Consume before sending, including
-    // timeout/cancellation, then install only a validated Start replacement.
-    if store.select_sources(&mut options).unwrap_or(false) {
-        store
-            .replace(None)
-            .map_err(|_| failed("cannot retire ScreenCast selection"))?;
-    }
-    request(&bus, &mut responses, "SelectSources", &(&path, options)).await?;
-    let options = HashMap::from([("handle_token", token())]);
-    let mut result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
+    // Prefer one combined RemoteDesktop + ScreenCast session: it captures the
+    // monitor and lets the same session inject pointer and keyboard input.
+    // Portals without RemoteDesktop keep the capture-only session.
+    let (path, mut result, granted) = match remote::combined(&bus, &mut responses, store).await? {
+        Some((path, result, _)) => (path, result, true),
+        None => {
+            let (path, result) = capture_only(&bus, &mut responses, store).await?;
+            (path, result, false)
+        }
+    };
     let replacement = result
         .remove("restore_token")
         .and_then(|value| String::try_from(value).ok());
     let source = Source::from_reply(result)?;
+    // The validated monitor stream is the node the input calls address.
+    let input = granted.then(|| remote::spawn(bus.clone(), path.clone(), source.node));
     if store.replace(replacement).is_err() {
         tracing::warn!("Could not persist ScreenCast selection");
     }
@@ -257,7 +252,41 @@ async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError>
         closed,
         source,
         remote: remote.into(),
+        input,
     })
+}
+
+// ScreenCast only: the shared monitor, without any input device.
+async fn capture_only(
+    bus: &Connection,
+    responses: &mut MessageStream,
+    store: &token::TokenStore<'_>,
+) -> Result<(OwnedObjectPath, Properties), DesktopError> {
+    let token = || Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()));
+    let options = HashMap::from([("handle_token", token()), ("session_handle_token", token())]);
+    let mut created = request(bus, responses, CAST, "CreateSession", &options).await?;
+    // The portal returns a string here, but subsequent calls require 'o'.
+    let value = created
+        .remove("session_handle")
+        .ok_or_else(|| failed("missing session handle"))?;
+    let path =
+        OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
+    let mut options = HashMap::from([
+        ("handle_token", token()),
+        ("types", Variant::from(1u32)),
+        ("multiple", Variant::from(false)),
+    ]);
+    // Selection tokens are single-use. Consume before sending, including
+    // timeout/cancellation, then install only a validated Start replacement.
+    if store.select_sources(&mut options).unwrap_or(false) {
+        store
+            .replace(None)
+            .map_err(|_| failed("cannot retire ScreenCast selection"))?;
+    }
+    request(bus, responses, CAST, "SelectSources", &(&path, options)).await?;
+    let options = HashMap::from([("handle_token", token())]);
+    let result = request(bus, responses, CAST, "Start", &(&path, "", options)).await?;
+    Ok((path, result))
 }
 
 struct Frame {
@@ -371,7 +400,7 @@ impl Latest {
 async fn run(
     latest: &Latest,
     stop: &CancellationToken,
-    ready: &mpsc::SyncSender<Result<Source, DesktopError>>,
+    ready: &mpsc::SyncSender<Result<(Source, Option<Remote>), DesktopError>>,
     restore_token: bool,
 ) -> Result<(), DesktopError> {
     let dedicated_dir = if restore_token {
@@ -388,6 +417,7 @@ async fn run(
         mut closed,
         source,
         remote,
+        input,
     } = tokio::time::timeout(CaptureTool::Portal.timeout(), authorize(&store))
         .await
         .map_err(|_| failed("timed out waiting for screen sharing permission"))??;
@@ -425,7 +455,7 @@ async fn run(
         .kill_on_drop(true)
         .spawn()
         .map_err(failed)?;
-    let mut input = child.stdout.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
     let result = tokio::select! {
         biased;
         _ = stop.cancelled() => Ok(()),
@@ -435,13 +465,13 @@ async fn run(
             }
         } => Err(failed("screen sharing ended")),
         result = async {
-            let mut first = Some(source);
+            let mut first = Some((source, input));
             loop {
-                let frame = tokio::time::timeout(FRAME_WAIT, read_frame(&mut input)).await
+                let frame = tokio::time::timeout(FRAME_WAIT, read_frame(&mut output)).await
                     .map_err(|_| failed("PipeWire stream timed out"))??;
                 latest.publish(Ok(frame));
-                if let Some(source) = first.take() {
-                    ready.send(Ok(source)).map_err(|_| DesktopError::Cancelled)?;
+                if let Some(grant) = first.take() {
+                    ready.send(Ok(grant)).map_err(|_| DesktopError::Cancelled)?;
                 }
             }
         } => result,
@@ -465,6 +495,7 @@ pub(super) struct Session {
     latest: Arc<Latest>,
     stop: CancellationToken,
     worker: Option<std::thread::JoinHandle<()>>,
+    input: Option<Remote>,
 }
 
 impl Session {
@@ -495,14 +526,20 @@ impl Session {
                 }
             })
             .map_err(failed)?;
-        let source = started.recv().map_err(failed)??;
+        let (source, input) = started.recv().map_err(failed)??;
         Ok(Self {
             tracked: source.track(),
             source,
             latest,
             stop,
             worker: Some(worker),
+            input,
         })
+    }
+
+    /// Present only when the portal granted a combined RemoteDesktop session.
+    pub(super) fn input(&self) -> Option<&Remote> {
+        self.input.as_ref()
     }
 
     pub(super) fn monitor(&mut self) -> Result<MonitorInfo, DesktopError> {
@@ -511,11 +548,15 @@ impl Session {
             let frame = latest.as_ref().map_err(failed)?;
             (frame.width, frame.height)
         };
-        if let Some((watcher, name)) = &mut self.tracked {
-            tracked_monitor(watcher.snapshot()?, name, width, height)
+        let info = if let Some((watcher, name)) = &mut self.tracked {
+            tracked_monitor(watcher.snapshot()?, name, width, height)?
         } else {
-            self.source.monitor(width, height)
+            self.source.monitor(width, height)?
+        };
+        if let Some(input) = &self.input {
+            input.set_geometry(info.bounds, info.scale_factor);
         }
+        Ok(info)
     }
 
     pub(super) fn frame(&self) -> Result<RgbaImage, DesktopError> {
@@ -611,6 +652,7 @@ mod tests {
     #[test]
     fn untracked_portal_source_uses_both_axes_for_fractional_scale() {
         let source = Source {
+            node: 42,
             id: "share".into(),
             target: "path=42".into(),
             position: None,
@@ -657,6 +699,33 @@ mod tests {
         assert_eq!(right.scale_factor, 1.5);
         outputs.pop();
         assert!(tracked_monitor(outputs, "right", 1920, 1080).is_err());
+    }
+
+    // Next method call from the client. A portal without RemoteDesktop refuses
+    // the combined RemoteDesktop + ScreenCast handshake, so the client must fall
+    // back to a capture-only ScreenCast session.
+    async fn next_request(messages: &mut MessageStream, bus: &Connection) -> zbus::Message {
+        loop {
+            let message = messages.next().await.unwrap().unwrap();
+            if message.header().message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            if message
+                .header()
+                .interface()
+                .is_some_and(|name| name.as_str() == "org.freedesktop.portal.RemoteDesktop")
+            {
+                bus.reply_error(
+                    &message.header(),
+                    "org.freedesktop.DBus.Error.UnknownInterface",
+                    &(),
+                )
+                .await
+                .unwrap();
+                continue;
+            }
+            return message;
+        }
     }
 
     // Exercise the actual D-Bus signatures and UNIX_FD handoff on a private
@@ -758,12 +827,7 @@ esac"#,
                 "OpenPipeWireRemote",
                 "Close",
             ] {
-                let request = loop {
-                    let msg = messages.next().await.unwrap().unwrap();
-                    if msg.header().message_type() == zbus::message::Type::MethodCall {
-                        break msg;
-                    }
-                };
+                let request = next_request(&mut messages, &bus).await;
                 let header = request.header();
                 assert_eq!(header.member().unwrap().as_str(), method);
                 let mut response = HashMap::new();

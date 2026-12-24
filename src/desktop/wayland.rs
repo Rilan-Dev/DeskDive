@@ -1353,8 +1353,164 @@ fn unavailable() -> DesktopError {
     DesktopError::Unavailable("Wayland input".into())
 }
 
+fn input_unavailable() -> DesktopError {
+    DesktopError::Unavailable("Wayland input not granted".into())
+}
+
 fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
     matches!(error, DesktopError::Unavailable(_))
+}
+
+/// Physical pixel for a normalized primitive point. The captured observation
+/// supplies the bounds; the live monitor list rejects a point that would land in
+/// the gap between outputs.
+fn target_pixel(
+    point: NormPoint,
+    bounds: Rect,
+    monitors: &[MonitorInfo],
+) -> Result<(i32, i32), DesktopError> {
+    let (x, y) = point.to_pixel(bounds)?;
+    if !monitors.iter().any(|monitor| monitor.bounds.contains(x, y)) {
+        return Err(DesktopError::InvalidInput(
+            "Target outside active displays".into(),
+        ));
+    }
+    Ok((x, y))
+}
+
+/// Press-to-release hold and the gap between repeated edges, matching the paced
+/// native drivers. A compositor may coalesce a press and release that arrive in
+/// the same frame, so each edge is held for at least one frame.
+fn edge_delays(pacing: crate::control::ActionPacing) -> (Duration, Duration) {
+    let hold = match pacing {
+        crate::control::ActionPacing::Calm => 32,
+        crate::control::ActionPacing::Standard => 16,
+        crate::control::ActionPacing::Fast => 4,
+    };
+    (Duration::from_millis(hold), Duration::from_millis(50))
+}
+
+/// Inject one primitive through the portal session. Blocking by design: `Remote`
+/// answers on a channel drained by the async runtime, so callers run this on the
+/// blocking pool instead of a runtime worker.
+fn inject(
+    input: &portal::Remote,
+    bounds: Rect,
+    monitors: &[MonitorInfo],
+    primitive: Primitive,
+    pacing: crate::control::ActionPacing,
+    token: &CancellationToken,
+) -> Result<(), DesktopError> {
+    let (hold, gap) = edge_delays(pacing);
+    let check = || {
+        if token.is_cancelled() {
+            Err(DesktopError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    match primitive {
+        Primitive::Move { point } => {
+            let (x, y) = target_pixel(point, bounds, monitors)?;
+            input.move_to(x, y)
+        }
+        Primitive::Click {
+            point,
+            button,
+            count,
+        } => {
+            let (x, y) = target_pixel(point, bounds, monitors)?;
+            input.move_to(x, y)?;
+            for index in 1..=count {
+                if index > 1 {
+                    std::thread::sleep(gap);
+                }
+                check()?;
+                input.button(button, true)?;
+                std::thread::sleep(hold);
+                // Release before reporting cancellation: a refused step must not
+                // leave a button held down.
+                input.button(button, false)?;
+            }
+            Ok(())
+        }
+        Primitive::Press { button } => {
+            check()?;
+            input.button(button, true)
+        }
+        Primitive::Release { button } => {
+            // Always send the up edge; stranding a held button is worse than
+            // reporting cancellation after the release.
+            input.button(button, false)?;
+            check()
+        }
+        Primitive::Drag { from, to, button } => {
+            let (x, y) = target_pixel(from, bounds, monitors)?;
+            let (tx, ty) = target_pixel(to, bounds, monitors)?;
+            input.move_to(x, y)?;
+            check()?;
+            input.button(button, true)?;
+            // The portal exposes no cursor readback to interpolate against, so
+            // the drag is one motion between the two edges while held.
+            let moved = check().and_then(|()| input.move_to(tx, ty));
+            let released = input.button(button, false);
+            moved?;
+            released
+        }
+        Primitive::Scroll { target, delta } => {
+            let (x, y) = target_pixel(target, bounds, monitors)?;
+            input.move_to(x, y)?;
+            for index in 0..delta.unsigned_abs() {
+                if index > 0 {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                check()?;
+                input.wheel(delta.signum())?;
+            }
+            Ok(())
+        }
+        Primitive::Key { chord } => {
+            if chord.is_empty() || chord.iter().any(String::is_empty) {
+                return Err(DesktopError::InvalidInput("chord".into()));
+            }
+            // Press in order, release in reverse, so modifiers are delivered
+            // before the key they modify and lifted after it.
+            let mut held: Vec<&str> = Vec::new();
+            let mut failure = None;
+            for key in &chord {
+                if let Err(error) = check() {
+                    failure = Some(error);
+                    break;
+                }
+                match input.key(key, true) {
+                    Ok(()) => {
+                        held.push(key.as_str());
+                        // Earlier keys can move focus; let the compositor settle.
+                        std::thread::sleep(hold);
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            let mut released = Ok(());
+            for key in held.iter().rev() {
+                if let Err(error) = input.key(key, false) {
+                    released = Err(error);
+                }
+            }
+            match (failure, released) {
+                (Some(error), _) | (None, Err(error)) => Err(error),
+                (None, Ok(())) => Ok(()),
+            }
+        }
+        Primitive::Text(text) => {
+            check()?;
+            input.type_text(&text)
+        }
+    }
 }
 
 impl Plasma {
@@ -1462,6 +1618,39 @@ impl WaylandDesktop {
             })
             .await
     }
+
+    /// The portal exposes no window identity or window geometry for the shared
+    /// monitor, so the observation's binding and source revision are the only
+    /// target evidence this backend can offer. The pinned evidence carries what
+    /// this backend itself reported (`binding()` and `source_revision()` are not
+    /// overridden here, so both sides read the same default values); anything
+    /// else means the surface was re-bound or the capture source moved.
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            let id = target.observation.observation_id.get();
+            if target.evidence.binding != self.binding().reference
+                || target.evidence.source_revision != self.source_revision(id)
+            {
+                return CheckResult::Changed;
+            }
+            // Without an open session there is nothing to actuate against.
+            let Some(driver) = self.driver.get() else {
+                return CheckResult::Unavailable;
+            };
+            // A pin whose capture slot is gone can never be actuated. Live
+            // geometry drift is caught by apply(), which re-resolves the
+            // observation against the monitors before injecting anything.
+            if !driver
+                .core()
+                .metadata()
+                .iter()
+                .any(|meta| meta.observation_id == id)
+            {
+                return CheckResult::Unavailable;
+            }
+            CheckResult::Matched
+        })
+    }
 }
 
 impl DesktopBackend for WaylandDesktop {
@@ -1498,19 +1687,108 @@ impl DesktopBackend for WaylandDesktop {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // ScreenCast consent and the evdev opt-in prove neither clean exclusion
-        // for Frame Tap nor a live takeover bound for native input.
-        WaylandEvidence::default().capabilities(self.wayland_input)
+        // A combined RemoteDesktop grant authorizes this compositor for pointer
+        // and keyboard input; ScreenCast consent alone proves nothing. The only
+        // live takeover proof available here is the opt-in read-only evdev
+        // monitor: physical events reach the owner and pause automation. That is
+        // not a compositor grab and proves neither clean exclusion for Frame Tap
+        // nor trusted presentation, so both stay false.
+        let input = self
+            .driver
+            .get()
+            .is_some_and(|driver| driver.portal_input().is_ok());
+        // Probe only once this backend has opened a capture session. An
+        // unstarted desktop must not advertise a monitor it has not established,
+        // and the probe touches /dev/input, so it waits for the opt-in desktop
+        // to exist. The proof stays what the probe returns: readable evdev nodes
+        // whose physical events reach the owner.
+        let live_takeover =
+            (self.driver.get().is_some() && self.monitor && probe_evdev_monitor().is_ok())
+                .then_some(InterventionCapability {
+                    source: InterventionSource::Evdev,
+                    // Detection to pause is one owner poll of an already readable evdev
+                    // node; the portal owns injection, so relinquishment has no injected
+                    // input to release.
+                    relinquishment_bound: Duration::from_millis(100),
+                });
+        WaylandEvidence {
+            live_takeover,
+            compositor_authorized: input,
+            pointer_verified: input,
+            release_verified: input,
+            ..WaylandEvidence::default()
+        }
+        .capabilities(self.wayland_input)
+    }
+
+    // The control layer only asks the backend's `preflight()`, so the driver-style
+    // `preflight_target()` above has to be wired in here.
+    fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        self.preflight_target(target)
     }
 
     // Stage 3 must override apply_paced() here so Calm never falls back to Standard.
     fn apply(
         &self,
-        _: u64,
-        _: Primitive,
-        _: CancellationToken,
+        observation_id: u64,
+        primitive: Primitive,
+        cancellation_token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-        Box::pin(async { Err(unavailable()) })
+        self.apply_paced(
+            observation_id,
+            primitive,
+            crate::control::ActionPacing::Standard,
+            cancellation_token,
+        )
+    }
+
+    fn apply_paced(
+        &self,
+        observation_id: u64,
+        primitive: Primitive,
+        pacing: crate::control::ActionPacing,
+        cancellation_token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        Box::pin(async move {
+            // Receipt timestamps are the control layer's own clock, so they use
+            // the same Instant type the paced native drivers record.
+            let started_at = tokio::time::Instant::now();
+            // Nothing has been granted before the capture session opens, so
+            // there is no portal handle to inject through.
+            let Some(driver) = self.driver.get() else {
+                return Err(unavailable());
+            };
+            let input = driver.portal_input()?;
+            // monitors() also refreshes the stream geometry the Remote maps onto.
+            let monitors = driver.monitors()?;
+            // Reject a stale observation before any input leaves this process,
+            // exactly as the paced native drivers do: the capture slot must exist
+            // and must have been taken under the monitors we are about to inject
+            // into.
+            let Some(bounds) = driver
+                .core()
+                .metadata()
+                .into_iter()
+                .find(|meta| meta.observation_id == observation_id && meta.monitors == monitors)
+                .map(|meta| meta.bounds)
+            else {
+                return Err(DesktopError::StaleObservation(observation_id));
+            };
+            if cancellation_token.is_cancelled() {
+                return Err(DesktopError::Cancelled);
+            }
+            let token = cancellation_token.clone();
+            tokio::task::spawn_blocking(move || {
+                inject(&input, bounds, &monitors, primitive, pacing, &token)
+            })
+            .await
+            .map_err(|error| DesktopError::Backend(error.to_string()))??;
+            Ok(Receipt {
+                observation_id,
+                started_at,
+                completed_at: tokio::time::Instant::now(),
+            })
+        })
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -1526,6 +1804,16 @@ impl DesktopBackend for WaylandDesktop {
 }
 
 impl CaptureDriver {
+    /// Native input exists only when the portal granted a combined
+    /// RemoteDesktop session; capture-only portals have none.
+    fn portal_input(&self) -> Result<portal::Remote, DesktopError> {
+        let input = match &*self.capture.lock().unwrap() {
+            CaptureSession::Portal(session) => session.input().cloned(),
+            _ => None,
+        };
+        input.ok_or_else(input_unavailable)
+    }
+
     fn open(tool: CaptureTool, restore_token: bool) -> Result<Self, DesktopError> {
         let session = match tool {
             CaptureTool::KWin => Self::new_kwin(restore_token)?,
@@ -1722,20 +2010,20 @@ impl Driver for CaptureDriver {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        self.portal_input()?.move_to(x, y)
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        self.portal_input()?.button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        self.portal_input()?.wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        self.portal_input()?.key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        self.portal_input()?.type_text(text)
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         // No physical input monitoring is claimed, so there is nothing to report.
