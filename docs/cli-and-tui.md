@@ -108,3 +108,13 @@ DeskDive keeps the 6-tool MCP surface while enforcing `ExternalHost` registratio
 | `session_stop` | Halt automation, release held inputs immediately, and flush pending audio. |
 
 Pass `--headless` or `--hud auto` when no floating HUD pill is needed.
+
+### Single-acting lock (`runtime.lock`) and multi-directory hosts
+
+DeskDive allows at most one acting process at a time via a non-blocking advisory file lock at `~/.config/deskdive/run/runtime.lock` (`DesktopClaim`) so a single owner controls OS pointer/keyboard actuation and local safety gates. Non-acting execution modes (`dry_run` and `guide`) skip acquiring `runtime.lock`.
+
+- **Standalone collision in multi-directory hosts**: When no resident `deskdive daemon` is running, `deskdive mcp` runs standalone without binding the local IPC listener and acquires `runtime.lock` directly. Multi-directory MCP hosts (such as OpenCode with a global `mcp.servers.deskdive` entry from `deskdive connect opencode` or `deskdive mcp --print-config`) that spawn one stdio `deskdive mcp` process per open project directory will collide on `runtime.lock`: the first process acquires the lock and extra instances fail fast with exit code `5` (`blocked`) and `DeskDive: Another acting DeskDive process already holds <path>/runtime.lock`.
+- **Current MCP protocol revision (`2025-11-25`)**: On `initialize`, `deskdive mcp` echoes `2024-11-05`, `2025-03-26`, or `2025-06-18` when requested and defaults to `2025-11-25` otherwise. Newer revisions such as `2026-07-28` are not negotiated yet, so host-side connection pooling options that require `2026-07-28` (for example, OpenCode's `pool: true`) are ignored by the host.
+- **Recommended setups**:
+  - **Use the resident daemon (`deskdive daemon start`)**: Start the daemon before opening multiple workspaces. The daemon holds `runtime.lock` and listens on local IPC v2, so each `deskdive mcp` process attaches over IPC instead of contending for `runtime.lock`, while the single-writer `Owner` continues to serialize active turns and desktop mutations.
+  - **Standalone mode**: Without a resident daemon, keep one active MCP workspace/process at a time, or configure `deskdive mcp` per project instead of globally across concurrent directories.
