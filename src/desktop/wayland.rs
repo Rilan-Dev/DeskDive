@@ -19,6 +19,9 @@ use zbus::{Fd, OwnedVariant, Variant};
 use super::kwin::{self, LogicalOutput};
 use super::*;
 
+mod hyprland;
+mod physical;
+
 #[derive(Clone, Debug, PartialEq)]
 struct WaylandMonitor {
     info: MonitorInfo,
@@ -30,6 +33,15 @@ struct WaylandMonitor {
 
 #[derive(Clone)]
 pub struct WaylandDesktop {
+    tool: CaptureTool,
+    monitor: bool,
+    wayland_input: bool,
+    restore_token: bool,
+    driver: Arc<tokio::sync::OnceCell<CaptureDriver>>,
+}
+
+#[derive(Clone)]
+struct CaptureDriver {
     core: Arc<DesktopCore>,
     capture: Arc<Mutex<CaptureSession>>,
 }
@@ -37,6 +49,7 @@ pub struct WaylandDesktop {
 enum CaptureSession {
     Single { tool: CaptureTool, bounds: Rect },
     Plasma(Box<Plasma>),
+    Hyprland(Vec<WaylandMonitor>),
     Portal(portal::Session),
 }
 
@@ -274,8 +287,10 @@ fn grim_frame() -> Result<RgbaImage, DesktopError> {
     grim_command(&["-t", "png", "-"])
 }
 
-fn grim_output_frame(output: &str) -> Result<RgbaImage, DesktopError> {
-    grim_command(&["-o", output, "-t", "png", "-"])
+fn grim_output_frame(output: &MonitorInfo) -> Result<RgbaImage, DesktopError> {
+    // grim's default greatest-output scale has a 1x floor.
+    let scale = output.scale_factor.to_string();
+    grim_command(&["-o", &output.id, "-s", &scale, "-t", "png", "-"])
 }
 
 fn grim_command(args: &[&str]) -> Result<RgbaImage, DesktopError> {
@@ -932,21 +947,78 @@ fn logical_union(monitors: &[WaylandMonitor]) -> Result<Rect, DesktopError> {
     )
 }
 
-struct MonitorFact {
-    name: String,
-    logical: Rect,
-    native: (u32, u32),
-    scale: f64,
+/// Project signed compositor coordinates onto the common pixel grid. Work
+/// outwards from zero so a rounded logical extent cannot move the origin.
+fn output_origins(outputs: &[LogicalOutput], peak: f64, vertical: bool) -> Vec<f64> {
+    let axis = |i: usize| {
+        let o = &outputs[i];
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = o.logical;
+        let (start, len, native, cross, span) = if vertical {
+            (y, height, o.native.1, x, width)
+        } else {
+            (x, width, o.native.0, y, height)
+        };
+        let start = i64::from(start);
+        let cross = i64::from(cross);
+        (
+            start..start + i64::from(len),
+            cross..cross + i64::from(span),
+            f64::from(native),
+        )
+    };
+    let mut order: Vec<_> = (0..outputs.len()).collect();
+    order.sort_by_key(|&i| {
+        let start = axis(i).0.start;
+        (start >= 0, start.abs())
+    });
+    let mut origins = vec![0.; outputs.len()];
+    for (index, &i) in order.iter().enumerate() {
+        let (range, cross, native) = axis(i);
+        let backwards = range.start < 0;
+        let sign = if backwards { -1. } else { 1. };
+        let mut origin = (range.start as f64 * peak).round();
+        if backwards && range.end == 0 && outputs[i].scale == peak {
+            origin = -native;
+        }
+        let mut seam: Option<f64> = None;
+        let mut limit = f64::NEG_INFINITY;
+        for &j in &order[..index] {
+            let (other, across, pixels) = axis(j);
+            if cross.start >= across.end || across.start >= cross.end {
+                continue;
+            }
+            let (gap, extent, scale) = if backwards {
+                (other.start - range.end, native, outputs[i].scale)
+            } else {
+                (range.start - other.end, pixels, outputs[j].scale)
+            };
+            if gap < 0 {
+                continue;
+            }
+            // Only a touching output that fills its grid cell anchors a seam.
+            // Lower-DPI displays keep their unused space, and even a one-unit
+            // compositor gap must leave at least one unaddressable pixel.
+            let edge = sign * origins[j] + extent;
+            if gap == 0 && scale == peak {
+                seam = Some(seam.map_or(edge, |s| s.max(edge)));
+            }
+            limit = limit.max(edge + f64::from(gap > 0));
+        }
+        origins[i] = sign * seam.unwrap_or(sign * origin).max(limit);
+    }
+    origins
 }
 
-fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, DesktopError> {
+fn place_monitors(mut facts: Vec<LogicalOutput>) -> Result<Vec<WaylandMonitor>, DesktopError> {
     if facts.is_empty() {
         return Err(DesktopError::Unavailable("no Wayland monitors".into()));
     }
-    let left = facts.iter().map(|f| f.logical.x).min().unwrap();
-    let top = facts.iter().map(|f| f.logical.y).min().unwrap();
-    let mut peak_x = 0.0_f64;
-    let mut peak_y = 0.0_f64;
+    let mut peak = 0.0_f64;
     for fact in &facts {
         if !fact.scale.is_finite() || fact.scale <= 0.0 {
             return Err(DesktopError::Backend(format!(
@@ -960,19 +1032,13 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
                 fact.name
             )));
         }
-        peak_x = peak_x
-            .max(fact.scale)
-            .max(f64::from(fact.native.0) / f64::from(fact.logical.width));
-        peak_y = peak_y
-            .max(fact.scale)
-            .max(f64::from(fact.native.1) / f64::from(fact.logical.height));
-    }
-    if !peak_x.is_finite() || !peak_y.is_finite() || peak_x <= 0.0 || peak_y <= 0.0 {
-        return Err(DesktopError::Backend("invalid monitor scale factor".into()));
+        peak = peak.max(fact.scale);
     }
     facts.sort_by(|a, b| {
         (a.logical.x, a.logical.y, &a.name).cmp(&(b.logical.x, b.logical.y, &b.name))
     });
+    let xs = output_origins(&facts, peak, false);
+    let ys = output_origins(&facts, peak, true);
     let mut monitors = Vec::with_capacity(facts.len());
     for (index, fact) in facts.into_iter().enumerate() {
         let (width, height) = fact.native;
@@ -982,10 +1048,7 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
                 fact.name
             )));
         }
-        // Ceil placement so rounded-down xdg-output logical sizes cannot make
-        // a native-width monitor intrude into its neighbour.
-        let x = ((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak_x).ceil();
-        let y = ((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak_y).ceil();
+        let (x, y) = (xs[index], ys[index]);
         if !x.is_finite()
             || !y.is_finite()
             || x < f64::from(i32::MIN)
@@ -999,8 +1062,8 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
             )));
         }
         let bounds = Rect {
-            x: x.round() as i32,
-            y: y.round() as i32,
+            x: x as i32,
+            y: y as i32,
             width,
             height,
         };
@@ -1039,17 +1102,7 @@ pub(crate) fn overlay_monitors(
 fn fallback_monitors_from_outputs(
     outputs: &[LogicalOutput],
 ) -> Result<Vec<WaylandMonitor>, DesktopError> {
-    place_monitors(
-        outputs
-            .iter()
-            .map(|output| MonitorFact {
-                name: output.name.clone(),
-                logical: output.logical,
-                native: output.native,
-                scale: output.scale,
-            })
-            .collect(),
-    )
+    place_monitors(outputs.to_vec())
 }
 
 fn init_kwin_monitors(
@@ -1065,7 +1118,7 @@ fn init_kwin_monitors(
                 output.name
             ))
         })?;
-        facts.push(MonitorFact {
+        facts.push(LogicalOutput {
             name: output.name.clone(),
             logical: output.logical,
             native: captured.image.dimensions(),
@@ -1195,14 +1248,14 @@ fn capture_grim_region(
 fn capture_grim_with(
     monitors: &[WaylandMonitor],
     bounds: Rect,
-    per_output: &mut impl FnMut(&str) -> Result<RgbaImage, DesktopError>,
+    per_output: &mut impl FnMut(&MonitorInfo) -> Result<RgbaImage, DesktopError>,
     full_desktop: &mut impl FnMut() -> Result<RgbaImage, DesktopError>,
 ) -> Result<RgbaImage, DesktopError> {
     let hit = capture_targets(monitors, bounds)?;
     let mut canvas = blank_canvas(bounds)?;
     let mut mapped_all = true;
     for monitor in &hit {
-        let Ok(shot) = per_output(&monitor.info.id) else {
+        let Ok(shot) = per_output(&monitor.info) else {
             mapped_all = false;
             break;
         };
@@ -1257,20 +1310,15 @@ fn map_spectacle_frame(
     let hit = capture_targets(monitors, bounds)?;
     let mut canvas = blank_canvas(bounds)?;
     for monitor in hit {
-        let logical = monitor.logical;
-        let sx = ((i64::from(logical.x) - i64::from(workspace.x)) as f64 * scale_x).round() as i64;
-        let sy = ((i64::from(logical.y) - i64::from(workspace.y)) as f64 * scale_y).round() as i64;
-        let sw = (f64::from(logical.width) * scale_x).round() as i64;
-        let sh = (f64::from(logical.height) * scale_y).round() as i64;
+        let crop = workspace
+            .project_region(monitor.logical, extent(frame))
+            .ok_or_else(|| DesktopError::Backend("unmappable monitor crop".into()))?;
         let left = i64::from(bounds.x).max(i64::from(monitor.info.bounds.x));
         let top = i64::from(bounds.y).max(i64::from(monitor.info.bounds.y));
         let right = (i64::from(bounds.x) + i64::from(bounds.width))
             .min(i64::from(monitor.info.bounds.x) + i64::from(monitor.info.bounds.width));
         let bottom = (i64::from(bounds.y) + i64::from(bounds.height))
             .min(i64::from(monitor.info.bounds.y) + i64::from(monitor.info.bounds.height));
-        if right <= left || bottom <= top || sw <= 0 || sh <= 0 {
-            continue;
-        }
         let frame_stride = frame.width() as usize;
         let canvas_stride = canvas.width() as usize;
         let source = frame.as_raw();
@@ -1278,16 +1326,17 @@ fn map_spectacle_frame(
         let source_xs: Vec<usize> = (left..right)
             .map(|dx| {
                 let monitor_x = (dx - i64::from(monitor.info.bounds.x)) as u64;
-                (sx + (monitor_x * sw as u64 / u64::from(monitor.info.bounds.width)) as i64)
-                    .clamp(0, i64::from(frame.width()) - 1) as usize
+                crop.x as usize
+                    + (monitor_x * u64::from(crop.width) / u64::from(monitor.info.bounds.width))
+                        as usize
             })
             .collect();
         let dst_x0 = (left - i64::from(bounds.x)) as usize;
         for dy in top..bottom {
             let monitor_y = (dy - i64::from(monitor.info.bounds.y)) as u64;
-            let source_y = (sy
-                + (monitor_y * sh as u64 / u64::from(monitor.info.bounds.height)) as i64)
-                .clamp(0, i64::from(frame.height()) - 1) as usize;
+            let source_y = crop.y as usize
+                + (monitor_y * u64::from(crop.height) / u64::from(monitor.info.bounds.height))
+                    as usize;
             let source_row = source_y * frame_stride * 4;
             let dst_row = ((dy - i64::from(bounds.y)) as usize * canvas_stride + dst_x0) * 4;
             for (offset, source_x) in source_xs.iter().enumerate() {
@@ -1341,9 +1390,7 @@ impl Plasma {
                         "{primary}; spectacle fallback also failed: {e}"
                     ))
                 })?;
-                tracing::warn!(
-                    "KWin ScreenShot2 capture failed ({primary}); falling back to spectacle"
-                );
+                tracing::warn!(kind = "kwin_unavailable", "spectacle_fallback");
                 self.source = OutputCapture::Spectacle;
                 Ok(image)
             }
@@ -1362,6 +1409,12 @@ pub fn has_layer_shell() -> Option<bool> {
     crate::overlay::wayland::has_layer_shell()
 }
 
+/// Read-only check for opt-in `[control] wayland_monitor = true` device access.
+/// Callers must only invoke this when the user opted in.
+pub fn probe_evdev_monitor() -> std::io::Result<usize> {
+    physical::probe()
+}
+
 impl WaylandDesktop {
     /// Only warn in diagnostics. A genuinely black screen is a valid frame.
     pub fn blank_capture_diagnostic(frame: &RgbaImage) -> Option<&'static str> {
@@ -1371,9 +1424,112 @@ impl WaylandDesktop {
     }
 
     pub fn new() -> Result<Self, DesktopError> {
-        let session = match CaptureTool::detect() {
-            CaptureTool::KWin => Self::new_kwin()?,
-            CaptureTool::Portal => CaptureSession::Portal(portal::Session::open()?),
+        Self::with_settings(&Default::default())
+    }
+
+    pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
+        let tool = CaptureTool::detect();
+        let driver = if matches!(tool, CaptureTool::KWin | CaptureTool::Portal) {
+            Arc::default()
+        } else {
+            let driver = CaptureDriver::open(tool, settings.wayland_restore_token)?;
+            Arc::new(tokio::sync::OnceCell::new_with(Some(driver)))
+        };
+        Ok(Self {
+            monitor: settings.wayland_monitor,
+            wayland_input: settings.wayland_input,
+            restore_token: settings.wayland_restore_token,
+            tool,
+            driver,
+        })
+    }
+
+    // Driver::monitors is shared by observation and input validation. Open
+    // only for an actual frame request, before resolving the selected source.
+    async fn for_capture(&self, request: &CaptureRequest) -> Result<&CaptureDriver, DesktopError> {
+        if let Some((w, h)) = request.max_size
+            && (w == 0 || h == 0)
+        {
+            return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
+        }
+        let tool = self.tool;
+        let restore_token = self.restore_token;
+        self.driver
+            .get_or_try_init(|| async move {
+                tokio::task::spawn_blocking(move || CaptureDriver::open(tool, restore_token))
+                    .await
+                    .map_err(|e| DesktopError::Backend(e.to_string()))?
+            })
+            .await
+    }
+}
+
+impl DesktopBackend for WaylandDesktop {
+    // Hyprland identifies only the focused window. Keep the default
+    // configure_exclusions refusal for nonempty lists before portal startup.
+    fn app_coverage(&self, _source: Rect, excluded_apps: &[String]) -> AppCoverage {
+        if excluded_apps.is_empty() {
+            return AppCoverage::Covered;
+        }
+        AppCoverage::Uncertain
+    }
+
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        Box::pin(async move { self.for_capture(&request).await?.observe(request).await })
+    }
+
+    fn observe_passive(
+        &self,
+        request: CaptureRequest,
+    ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        Box::pin(async move {
+            self.for_capture(&request)
+                .await?
+                .observe_passive(request)
+                .await
+        })
+    }
+
+    fn capture_backend(&self) -> Option<&'static str> {
+        match self.driver.get() {
+            Some(driver) => Driver::capture_backend(driver),
+            None => Some(self.tool.name()),
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        // ScreenCast consent and the evdev opt-in prove neither clean exclusion
+        // for Frame Tap nor a live takeover bound for native input.
+        WaylandEvidence::default().capabilities(self.wayland_input)
+    }
+
+    // Stage 3 must override apply_paced() here so Calm never falls back to Standard.
+    fn apply(
+        &self,
+        _: u64,
+        _: Primitive,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        if self.monitor {
+            return physical::WAYLAND_MONITOR.sync_scope(self.monitor, physical::events);
+        }
+        Box::pin(futures::stream::pending())
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl CaptureDriver {
+    fn open(tool: CaptureTool, restore_token: bool) -> Result<Self, DesktopError> {
+        let session = match tool {
+            CaptureTool::KWin => Self::new_kwin(restore_token)?,
+            CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(restore_token)?),
             _ => Self::new_grim()?,
         };
         Ok(Self {
@@ -1383,6 +1539,8 @@ impl WaylandDesktop {
     }
 
     fn new_grim() -> Result<CaptureSession, DesktopError> {
+        // Prefer the compositor's xdg-output sizes, shared with layer-shell.
+        // hyprctl prints scale with limited precision.
         if let Ok(mut watcher) = kwin::OutputWatcher::connect()
             && let Ok(outputs) = watcher.snapshot()
             && let Ok(monitors) = fallback_monitors_from_outputs(&outputs)
@@ -1394,13 +1552,18 @@ impl WaylandDesktop {
                 source: OutputCapture::Grim,
             })));
         }
+        if hyprland::detected()
+            && let Some(monitors) = hyprland::monitors()
+        {
+            return Ok(CaptureSession::Hyprland(monitors));
+        }
         Ok(CaptureSession::Single {
             tool: CaptureTool::Grim,
             bounds: extent(&grim_frame()?),
         })
     }
 
-    fn new_kwin() -> Result<CaptureSession, DesktopError> {
+    fn new_kwin(restore_token: bool) -> Result<CaptureSession, DesktopError> {
         let discovery = kwin::OutputWatcher::connect().and_then(|mut watcher| {
             let outputs = watcher.snapshot()?;
             Ok((watcher, outputs))
@@ -1408,7 +1571,7 @@ impl WaylandDesktop {
         let (watcher, outputs) = match discovery {
             Ok(found) => found,
             Err(error) if kwin_error_is_unavailable(&error) => {
-                return Self::kwin_fallback(error, None);
+                return Self::kwin_fallback(restore_token, error, None);
             }
             Err(error) => return Err(error),
         };
@@ -1422,24 +1585,23 @@ impl WaylandDesktop {
             }))),
             Err(error) if kwin_error_is_unavailable(&error) => {
                 drop(worker);
-                Self::kwin_fallback(error, Some((watcher, outputs)))
+                Self::kwin_fallback(restore_token, error, Some((watcher, outputs)))
             }
             Err(error) => Err(error),
         }
     }
 
     fn kwin_fallback(
+        restore_token: bool,
         primary: DesktopError,
         discovery: Option<(kwin::OutputWatcher, Vec<LogicalOutput>)>,
     ) -> Result<CaptureSession, DesktopError> {
         // Once the user is asked to choose a source, never silently capture
         // the whole desktop on denial, cancellation or a broken stream.
-        match portal::Session::open() {
+        match portal::Session::open(restore_token) {
             Ok(session) => return Ok(CaptureSession::Portal(session)),
-            Err(DesktopError::Unavailable(reason)) => {
-                tracing::warn!(
-                    "KWin unavailable ({primary}), portal unavailable ({reason}); trying Spectacle"
-                );
+            Err(DesktopError::Unavailable(_)) => {
+                tracing::warn!(kind = "portal_unavailable", "spectacle_fallback");
             }
             Err(error) => return Err(error),
         }
@@ -1467,14 +1629,19 @@ impl WaylandDesktop {
     }
 }
 
-impl Driver for WaylandDesktop {
+impl Driver for CaptureDriver {
     fn core(&self) -> &DesktopCore {
         &self.core
+    }
+
+    fn supports_bounded_hold(&self) -> bool {
+        false
     }
 
     fn capture_backend(&self) -> Option<&'static str> {
         let tool = match &*self.capture.lock().unwrap() {
             CaptureSession::Single { tool, .. } => *tool,
+            CaptureSession::Hyprland(_) => CaptureTool::Grim,
             CaptureSession::Plasma(session) => match session.source {
                 OutputCapture::Grim => CaptureTool::Grim,
                 OutputCapture::KWin(_) => CaptureTool::KWin,
@@ -1495,6 +1662,12 @@ impl Driver for WaylandDesktop {
                 work_area: None,
             }]),
             CaptureSession::Portal(session) => Ok(vec![session.monitor()?]),
+            CaptureSession::Hyprland(monitors) => {
+                *monitors = hyprland::monitors().ok_or_else(|| {
+                    DesktopError::Unavailable("Hyprland output geometry unavailable".into())
+                })?;
+                Ok(monitors.iter().map(|m| m.info.clone()).collect())
+            }
             CaptureSession::Plasma(session) => {
                 session.refresh()?;
                 Ok(session.monitors.iter().map(|m| m.info.clone()).collect())
@@ -1517,12 +1690,34 @@ impl Driver for WaylandDesktop {
                 Ok(image)
             }
             CaptureSession::Portal(session) => session.frame(),
+            CaptureSession::Hyprland(monitors) => capture_grim_region(monitors, bounds),
             CaptureSession::Plasma(session) => session.capture(bounds),
         }
     }
 
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
-        Ok(None)
+    fn active_window(
+        &self,
+        _: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        if !hyprland::detected() {
+            return Ok(None);
+        }
+        let session = self.capture.lock().unwrap();
+        let monitors = match &*session {
+            CaptureSession::Hyprland(monitors) => monitors.as_slice(),
+            CaptureSession::Plasma(session) if matches!(session.source, OutputCapture::Grim) => {
+                &session.monitors
+            }
+            CaptureSession::Single {
+                tool: CaptureTool::Grim,
+                ..
+            } => &[],
+            _ => return Ok(None),
+        };
+        Ok(hyprland::active_window(monitors).map(|w| {
+            let identity = WindowIdentity::from(&w);
+            (w, identity)
+        }))
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
@@ -1548,1710 +1743,13 @@ impl Driver for WaylandDesktop {
         Box::pin(futures::stream::pending())
     }
     fn caps(&self) -> Capabilities {
-        Capabilities {
-            capture: true,
-            ..Capabilities::default()
-        }
+        WaylandEvidence::default().capabilities(false)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::Write as _;
-
-    use futures::{FutureExt, StreamExt};
-
-    use super::*;
-
-    /// Built directly, so no capture helper or compositor is needed.
-    fn desktop() -> WaylandDesktop {
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        };
-        WaylandDesktop {
-            core: Arc::default(),
-            capture: Arc::new(Mutex::new(CaptureSession::Single {
-                tool: CaptureTool::Grim,
-                bounds,
-            })),
-        }
-    }
-
-    #[test]
-    fn gnome_sessions_use_the_portal_unless_nested_in_wlroots() {
-        for current in ["GNOME", "ubuntu:GNOME", "GNOME-Classic"] {
-            assert_eq!(
-                CaptureTool::from_session(Some(current), None, Some("true")),
-                CaptureTool::Portal
-            );
-            assert_eq!(
-                CaptureTool::detect_from(Some(current), None, None, Some("nested"), None),
-                CaptureTool::Grim
-            );
-        }
-        assert_eq!(
-            CaptureTool::from_session(None, Some("gnome"), None),
-            CaptureTool::Portal
-        );
-    }
-
-    #[test]
-    fn kde_sessions_use_kwin_and_wlroots_uses_grim() {
-        use CaptureTool::{Grim, KWin};
-        for (current, session, full) in [
-            (Some("KDE"), None, None),
-            (Some("KDE:GNOME"), None, None),
-            (Some("KDE"), Some("gnome"), Some("false")),
-            (Some("plasma"), None, None),
-            (None, Some("plasma"), None),
-            (
-                None,
-                Some("/usr/share/wayland-sessions/plasma.desktop"),
-                None,
-            ),
-            (None, None, Some("true")),
-        ] {
-            assert_eq!(
-                CaptureTool::from_session(current, session, full),
-                KWin,
-                "{current:?}/{session:?}/{full:?}"
-            );
-        }
-        for (current, session, full) in [
-            (Some("Hyprland"), None, None),
-            (Some("sway"), None, None),
-            (Some("sway"), Some("plasma"), Some("true")),
-            (None, None, None),
-        ] {
-            assert_eq!(
-                CaptureTool::from_session(current, session, full),
-                Grim,
-                "{current:?}/{session:?}/{full:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_spectacle_scratch_directory_is_private_and_removed_on_drop() {
-        let shot = TempShot::new().unwrap();
-        let dir = shot.dir.clone();
-        let config = shot.config.clone();
-        let path = shot.path().to_owned();
-        assert!(dir.is_dir());
-        assert!(config.is_dir());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-        }
-        std::fs::write(&path, b"not really a png").unwrap();
-        let command = spectacle_command(&shot);
-        assert!(
-            command
-                .get_envs()
-                .any(|(name, value)| name == "XDG_CONFIG_HOME"
-                    && value == Some(config.as_os_str()))
-        );
-        drop(shot);
-        assert!(!path.exists());
-        assert!(!config.exists());
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn grim_per_output_matches_overlay_monitor_coordinates() {
-        let outputs = vec![
-            LogicalOutput {
-                name: "DP-1".into(),
-                logical: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                },
-                native: (1920, 1080),
-                scale: 1.0,
-            },
-            LogicalOutput {
-                name: "DP-2".into(),
-                logical: Rect {
-                    x: 1920,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                },
-                native: (3840, 2160),
-                scale: 2.0,
-            },
-        ];
-        let monitors = fallback_monitors_from_outputs(&outputs).unwrap();
-        let overlay = overlay_monitors(&outputs).unwrap();
-        assert_eq!(
-            monitors.iter().map(|m| m.info.clone()).collect::<Vec<_>>(),
-            overlay
-        );
-        assert_eq!(
-            overlay[0].bounds,
-            Rect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080
-            }
-        );
-        assert_eq!(
-            overlay[1].bounds,
-            Rect {
-                x: 3840,
-                y: 0,
-                width: 3840,
-                height: 2160
-            }
-        );
-        let union = monitor_union(&monitors).unwrap();
-        let shot = capture_grim_with(
-            &monitors,
-            union,
-            &mut |id| {
-                Ok(match id {
-                    "DP-1" => RgbaImage::from_pixel(1920, 1080, image::Rgba([10, 20, 30, 255])),
-                    "DP-2" => RgbaImage::from_pixel(3840, 2160, image::Rgba([40, 50, 60, 255])),
-                    _ => unreachable!(),
-                })
-            },
-            &mut || unreachable!("per-output path should avoid full-desktop rescale"),
-        )
-        .unwrap();
-        assert_eq!(shot.dimensions(), (7680, 2160));
-        assert_eq!(shot.get_pixel(100, 100).0, [10, 20, 30, 255]);
-        assert_eq!(shot.get_pixel(3840 + 100, 100).0, [40, 50, 60, 255]);
-    }
-
-    #[test]
-    fn a_failing_grim_explains_when_the_compositor_lacks_wlr_screencopy() {
-        let status = std::process::Command::new("sh")
-            .args(["-c", "exit 1"])
-            .status()
-            .unwrap();
-        let error = grim_exit_error(
-            &status,
-            b"compositor doesn't support wlr-screencopy-unstable-v1\n",
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains("wlr-screencopy") && message.contains("wlroots"),
-            "{message}"
-        );
-    }
-
-    fn kwin_results(pairs: &[(&str, Variant<'_>)]) -> HashMap<String, OwnedVariant> {
-        pairs
-            .iter()
-            .map(|(key, value)| {
-                (
-                    (*key).to_owned(),
-                    OwnedVariant::try_from(value.try_clone().unwrap()).unwrap(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn kwin_worker_reports_an_unavailable_bus_to_the_monitor_probe() {
-        let worker =
-            KWinWorker::start(zbus::connection::Builder::address("unix:path=/dev/null")).unwrap();
-        assert!(matches!(
-            worker.capture(vec!["DP-1".into()]),
-            Err(DesktopError::Unavailable(e)) if e.contains("cannot connect to the session bus")
-        ));
-    }
-
-    #[cfg(feature = "tray")] // zbus/service
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn kwin_reuses_one_bus_connection_for_fresh_frames() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        use zbus::connection::Builder;
-
-        struct Screenshot(Arc<Mutex<Vec<String>>>);
-
-        #[zbus::interface(name = "org.kde.KWin.ScreenShot2")]
-        impl Screenshot {
-            fn capture_screen(
-                &self,
-                screen: &str,
-                options: HashMap<String, OwnedVariant>,
-                fd: Fd<'_>,
-                #[zbus(header)] header: zbus::message::Header<'_>,
-            ) -> HashMap<String, OwnedVariant> {
-                assert_eq!(screen, "DP-1");
-                assert!(bool::try_from(&options["native-resolution"]).unwrap());
-                assert!(!bool::try_from(&options["include-cursor"]).unwrap());
-                let mut senders = self.0.lock().unwrap();
-                senders.push(header.sender().unwrap().to_string());
-                let n = senders.len() as u8;
-                let mut socket = UnixStream::from(fd.as_fd().try_clone_to_owned().unwrap());
-                socket.write_all(&[n, 20, 30, 255].repeat(4)).unwrap();
-                kwin_results(&[
-                    ("format", Variant::from(17u32)),
-                    ("width", Variant::from(2u32)),
-                    ("height", Variant::from(2u32)),
-                    ("stride", Variant::from(8u32)),
-                    ("scale", Variant::from(if n == 4 { 1.5 } else { 2.0 })),
-                ])
-            }
-        }
-
-        let mut daemon = match tokio::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            child => child.unwrap(),
-        };
-        let mut address = String::new();
-        BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut address)
-            .await
-            .unwrap();
-        let senders = Arc::new(Mutex::new(Vec::new()));
-        let _service = Builder::address(address.trim())
-            .serve_at(KWIN_PATH, Screenshot(senders.clone()))
-            .name(KWIN_SERVICE)
-            .build()
-            .await
-            .unwrap();
-        let worker = KWinWorker::start(Builder::address(address.trim())).unwrap();
-        let output = LogicalOutput {
-            name: "DP-1".into(),
-            logical: Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            },
-            native: (2, 2),
-            scale: 2.0,
-        };
-        let monitors = init_kwin_monitors(&worker, &[output]).unwrap();
-        let bounds = monitors[0].info.bounds;
-        for n in 2..=3 {
-            let image = capture_kwin_region(&worker, &monitors, bounds).unwrap();
-            assert_eq!(image.get_pixel(0, 0).0, [n, 20, 30, 255]);
-        }
-        assert!(matches!(
-            capture_kwin_region(&worker, &monitors, bounds),
-            Err(DesktopError::Backend(e)) if e.contains("changed scale")
-        ));
-        drop(worker);
-        daemon.kill().await.unwrap();
-        let senders = senders.lock().unwrap();
-        assert_eq!(*senders, vec![senders[0].clone(); 4]);
-    }
-
-    #[test]
-    fn kwin_meta_requires_a_valid_scale_and_reads_the_screen_reply() {
-        let results = kwin_results(&[
-            ("type", Variant::from("raw")),
-            ("format", Variant::from(16u32)),
-            ("width", Variant::from(1440u32)),
-            ("height", Variant::from(2560u32)),
-            ("stride", Variant::from(5760u32)),
-            ("scale", Variant::from(1.2f64)),
-        ]);
-        let meta = KWinMeta::from_results(&results).unwrap();
-        assert_eq!((meta.width, meta.height, meta.stride), (1440, 2560, 5760));
-        assert!((meta.scale - 1.2).abs() < f64::EPSILON);
-
-        let missing_scale = kwin_results(&[
-            ("type", Variant::from("raw")),
-            ("format", Variant::from(16u32)),
-            ("width", Variant::from(1u32)),
-            ("height", Variant::from(1u32)),
-            ("stride", Variant::from(4u32)),
-        ]);
-        assert!(KWinMeta::from_results(&missing_scale).is_err());
-
-        let bad_scale = kwin_results(&[
-            ("type", Variant::from("raw")),
-            ("format", Variant::from(16u32)),
-            ("width", Variant::from(1u32)),
-            ("height", Variant::from(1u32)),
-            ("stride", Variant::from(4u32)),
-            ("scale", Variant::from(0.0f64)),
-        ]);
-        assert!(KWinMeta::from_results(&bad_scale).is_err());
-
-        let png = kwin_results(&[("type", Variant::from("png"))]);
-        assert!(KWinMeta::from_results(&png).is_err());
-    }
-
-    #[test]
-    fn the_kwin_stream_reader_handles_split_writes_truncation_and_timeout() {
-        let meta = KWinMeta {
-            format: 16,
-            width: 2,
-            height: 1,
-            stride: 8,
-            scale: 1.0,
-        };
-        let (read, mut write) = UnixStream::pair().unwrap();
-        let writer = std::thread::spawn(move || {
-            write.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        });
-        let data = read_kwin_stream(read, &meta, Instant::now() + Duration::from_secs(2)).unwrap();
-        writer.join().unwrap();
-        assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-
-        let (read, mut write) = UnixStream::pair().unwrap();
-        write.write_all(&[1, 2, 3]).unwrap();
-        drop(write);
-        let error =
-            read_kwin_stream(read, &meta, Instant::now() + Duration::from_secs(2)).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("truncated"), "{message}");
-
-        let (read, _write) = UnixStream::pair().unwrap();
-        let started = Instant::now();
-        let error =
-            read_kwin_stream(read, &meta, Instant::now() + Duration::from_millis(150)).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(2));
-        let message = error.to_string();
-        assert!(message.contains("did not answer"), "{message}");
-    }
-
-    #[test]
-    fn kwin_raw_frames_convert_common_qimage_formats_and_stride() {
-        let pixel = |format: u32, bytes: [u8; 4]| -> RgbaImage {
-            let meta = KWinMeta {
-                format,
-                width: 2,
-                height: 1,
-                stride: 12,
-                scale: 1.0,
-            };
-            // Two pixels per row, with four bytes of row padding.
-            let data = vec![
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[0], bytes[1], bytes[2], bytes[3], 0,
-                0, 0, 0,
-            ];
-            decode_kwin_frame(meta, data).unwrap()
-        };
-        // Format 4 (RGB32): B,G,R,X -> R,G,B,255.
-        assert_eq!(pixel(4, [1, 2, 3, 0])[(0, 0)], image::Rgba([3, 2, 1, 255]));
-        // Format 5 (ARGB32): B,G,R,A -> R,G,B,A.
-        assert_eq!(pixel(5, [1, 2, 3, 4])[(0, 0)], image::Rgba([3, 2, 1, 4]));
-        // Format 6 (ARGB32_Premultiplied): B,G,R,A -> unpremultiplied RGBA.
-        assert_eq!(
-            pixel(6, [128, 64, 32, 255])[(0, 0)],
-            image::Rgba([32, 64, 128, 255])
-        );
-        // Format 16 (RGBX8888): R,G,B,X -> R,G,B,255.
-        assert_eq!(pixel(16, [1, 2, 3, 0])[(0, 0)], image::Rgba([1, 2, 3, 255]));
-        // Format 17 (RGBA8888): already RGBA.
-        assert_eq!(pixel(17, [1, 2, 3, 4])[(0, 0)], image::Rgba([1, 2, 3, 4]));
-        // Format 18 (RGBA8888_Premultiplied): unpremultiplied in place.
-        assert_eq!(
-            pixel(18, [32, 64, 128, 255])[(0, 0)],
-            image::Rgba([32, 64, 128, 255])
-        );
-        let meta = KWinMeta {
-            format: 99,
-            width: 1,
-            height: 1,
-            stride: 4,
-            scale: 1.0,
-        };
-        assert!(decode_kwin_frame(meta, vec![0; 4]).is_err());
-    }
-
-    #[test]
-    fn kwin_raw_frames_skip_padding_rows_and_unpremultiply() {
-        let meta = KWinMeta {
-            format: 16,
-            width: 2,
-            height: 2,
-            stride: 12,
-            scale: 1.0,
-        };
-        let data = vec![
-            10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99, 70, 80, 90, 0, 11, 22, 33, 0, 88, 88, 88,
-            88,
-        ];
-        let image = decode_kwin_frame(meta, data).unwrap();
-        assert_eq!(image[(0, 0)], image::Rgba([10, 20, 30, 255]));
-        assert_eq!(image[(1, 0)], image::Rgba([40, 50, 60, 255]));
-        assert_eq!(image[(0, 1)], image::Rgba([70, 80, 90, 255]));
-        assert_eq!(image[(1, 1)], image::Rgba([11, 22, 33, 255]));
-
-        // RGBA8888_Premultiplied with alpha 0, partial alpha, and an
-        // out-of-range premultiplied channel that must clamp to 255.
-        let meta = KWinMeta {
-            format: 18,
-            width: 3,
-            height: 1,
-            stride: 12,
-            scale: 1.0,
-        };
-        let image = decode_kwin_frame(meta, vec![0, 0, 0, 0, 128, 64, 32, 128, 200, 200, 200, 100])
-            .unwrap();
-        assert_eq!(image[(0, 0)], image::Rgba([0, 0, 0, 0]));
-        assert_eq!(image[(1, 0)], image::Rgba([255, 128, 64, 128]));
-        assert_eq!(image[(2, 0)], image::Rgba([255, 255, 255, 100]));
-
-        // ARGB32_Premultiplied: B,G,R,A bytes are swapped before un-premultiplying.
-        let meta = KWinMeta {
-            format: 6,
-            width: 1,
-            height: 1,
-            stride: 4,
-            scale: 1.0,
-        };
-        let image = decode_kwin_frame(meta, vec![128, 64, 32, 128]).unwrap();
-        assert_eq!(image[(0, 0)], image::Rgba([64, 128, 255, 128]));
-    }
-
-    #[test]
-    fn an_observation_only_session_reports_no_input_events_instead_of_failing() {
-        // The control owner ends the session on any error from this stream.
-        assert!(desktop().input_events().next().now_or_never().is_none());
-    }
-
-    #[test]
-    fn a_command_that_never_answers_is_stopped_instead_of_waited_out() {
-        let mut command = std::process::Command::new("sleep");
-        command.arg("60");
-        let started = Instant::now();
-        let error = output_within(&mut command, Duration::from_millis(200)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// Children of this process that are dead but not yet waited for.
-    fn zombie_children() -> usize {
-        let me = std::process::id().to_string();
-        std::fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
-            .filter(|stat| {
-                // Format: "pid (name) state ppid ...". The name may contain
-                // spaces, so split after its closing parenthesis.
-                let mut rest = stat.rsplit_once(')').unwrap().1.split_whitespace();
-                let (state, ppid) = (rest.next(), rest.next());
-                state == Some("Z") && ppid == Some(me.as_str())
-            })
-            .count()
-    }
-
-    #[test]
-    fn a_timed_out_child_is_killed_and_reaped() {
-        let mut command = std::process::Command::new("sleep");
-        command.arg("61.375");
-        let _ = output_within(&mut command, Duration::from_millis(200));
-        // Other tests briefly leave zombies before they reap them. Only one
-        // that never goes away is a leak.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while zombie_children() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(zombie_children(), 0, "the timed-out child must be reaped");
-    }
-
-    #[test]
-    fn a_finished_command_returns_all_of_its_output() {
-        // Larger than a pipe buffer (64 KiB), so undrained pipes would deadlock.
-        let mut command = std::process::Command::new("sh");
-        command.args(["-c", "head -c 300000 /dev/zero; echo oops >&2; exit 3"]);
-        let output = output_within(&mut command, Duration::from_secs(10)).unwrap();
-        assert_eq!(output.stdout.len(), 300_000);
-        assert_eq!(output.stderr, b"oops\n");
-        assert_eq!(output.status.code(), Some(3));
-    }
-
-    #[test]
-    fn a_missing_command_is_reported_as_not_found() {
-        let mut command = std::process::Command::new("deskdive-no-such-tool");
-        let error = output_within(&mut command, Duration::from_secs(1)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn native_monitors_keep_their_pixels_and_never_overlap() {
-        let logical = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let monitors = place_monitors(vec![
-            MonitorFact {
-                name: "left".into(),
-                logical: logical(0, 0, 3840, 1600),
-                native: (3840, 1600),
-                scale: 1.0,
-            },
-            MonitorFact {
-                name: "right".into(),
-                logical: logical(3840, 0, 1200, 2133),
-                native: (1440, 2560),
-                scale: 1.2,
-            },
-            MonitorFact {
-                name: "bottom".into(),
-                logical: logical(1434, 1600, 1600, 900),
-                native: (1600, 900),
-                scale: 1.0,
-            },
-        ])
-        .unwrap();
-        let find = |id: &str| monitors.iter().find(|m| m.info.id == id).unwrap();
-        let left = find("left");
-        let right = find("right");
-        let bottom = find("bottom");
-        assert_eq!(left.info.bounds, logical(0, 0, 3840, 1600));
-        assert_eq!(right.info.bounds, logical(4608, 0, 1440, 2560));
-        assert_eq!(bottom.info.bounds, logical(1721, 1921, 1600, 900));
-        assert_eq!(right.info.scale_factor, 1.2);
-        assert!(left.info.primary && !right.info.primary);
-        for (i, a) in monitors.iter().enumerate() {
-            for b in &monitors[i + 1..] {
-                assert!(
-                    !overlaps(a.info.bounds, b.info.bounds),
-                    "{} overlaps {}",
-                    a.info.id,
-                    b.info.id
-                );
-            }
-        }
-        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2821));
-        assert_eq!(logical_union(&monitors).unwrap(), logical(0, 0, 5040, 2500));
-    }
-
-    #[test]
-    fn fractional_scaled_neighbours_do_not_overlap_by_a_pixel() {
-        let monitors = place_monitors(vec![
-            MonitorFact {
-                name: "left".into(),
-                logical: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1371,
-                    height: 771,
-                },
-                native: (1920, 1080),
-                scale: 1.4,
-            },
-            MonitorFact {
-                name: "right".into(),
-                logical: Rect {
-                    x: 1371,
-                    y: 0,
-                    width: 1371,
-                    height: 771,
-                },
-                native: (1920, 1080),
-                scale: 1.4,
-            },
-        ])
-        .unwrap();
-        assert_eq!(monitors[0].info.bounds.width, 1920);
-        assert!(monitors[1].info.bounds.x >= 1920, "{monitors:?}");
-        assert!(!overlaps(monitors[0].info.bounds, monitors[1].info.bounds));
-    }
-
-    #[test]
-    fn spectacle_capture_is_remapped_onto_the_native_monitor_grid() {
-        let monitors = place_monitors(vec![
-            MonitorFact {
-                name: "left".into(),
-                logical: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 2,
-                },
-                native: (4, 2),
-                scale: 1.0,
-            },
-            MonitorFact {
-                name: "right".into(),
-                logical: Rect {
-                    x: 4,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                },
-                native: (3, 3),
-                scale: 1.5,
-            },
-        ])
-        .unwrap();
-        let mut spectacled = RgbaImage::from_pixel(12, 4, image::Rgba([200, 200, 200, 255]));
-        for y in 0..4 {
-            for x in 0..12 {
-                let color = if x < 8 {
-                    [10, 20, 30, 255]
-                } else {
-                    [40, 50, 60, 255]
-                };
-                spectacled.put_pixel(x, y, image::Rgba(color));
-            }
-        }
-        let bounds = monitor_union(&monitors).unwrap();
-        let mapped = map_spectacle_frame(&spectacled, &monitors, bounds).unwrap();
-        assert_eq!(mapped.dimensions(), (9, 3));
-        assert_eq!(mapped.get_pixel(0, 0), &image::Rgba([10, 20, 30, 255]));
-        assert_eq!(mapped.get_pixel(3, 1), &image::Rgba([10, 20, 30, 255]));
-        assert_eq!(mapped.get_pixel(4, 0), &image::Rgba([0, 0, 0, 255]));
-        assert_eq!(mapped.get_pixel(0, 2), &image::Rgba([0, 0, 0, 255]));
-        assert_eq!(mapped.get_pixel(6, 0), &image::Rgba([40, 50, 60, 255]));
-        assert_eq!(mapped.get_pixel(8, 2), &image::Rgba([40, 50, 60, 255]));
-    }
-
-    #[test]
-    fn composing_monitors_fills_gaps_black_and_places_each_native_image() {
-        let monitors = place_monitors(vec![
-            MonitorFact {
-                name: "left".into(),
-                logical: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 2,
-                },
-                native: (4, 2),
-                scale: 1.0,
-            },
-            MonitorFact {
-                name: "right".into(),
-                logical: Rect {
-                    x: 4,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                },
-                native: (3, 3),
-                scale: 1.5,
-            },
-        ])
-        .unwrap();
-        let left = RgbaImage::from_pixel(4, 2, image::Rgba([10, 20, 30, 255]));
-        let right = RgbaImage::from_pixel(3, 3, image::Rgba([40, 50, 60, 255]));
-        assert_eq!(monitors[0].info.bounds.width, 4);
-        assert_eq!(monitors[1].info.bounds.x, 6);
-        let mut canvas = blank_canvas(Rect {
-            x: 0,
-            y: 0,
-            width: 9,
-            height: 3,
-        })
-        .unwrap();
-        copy_monitor(
-            &mut canvas,
-            Rect {
-                x: 0,
-                y: 0,
-                width: 9,
-                height: 3,
-            },
-            &left,
-            monitors[0].info.bounds,
-        );
-        copy_monitor(
-            &mut canvas,
-            Rect {
-                x: 0,
-                y: 0,
-                width: 9,
-                height: 3,
-            },
-            &right,
-            monitors[1].info.bounds,
-        );
-        assert_eq!(canvas.get_pixel(0, 0), &image::Rgba([10, 20, 30, 255]));
-        assert_eq!(canvas.get_pixel(4, 0), &image::Rgba([0, 0, 0, 255]));
-        assert_eq!(canvas.get_pixel(6, 0), &image::Rgba([40, 50, 60, 255]));
-        assert_eq!(canvas.get_pixel(8, 2), &image::Rgba([40, 50, 60, 255]));
-    }
-
-    #[test]
-    fn spectacle_rejects_invalid_bounds_before_spawning_a_capture() {
-        let monitors = vec![WaylandMonitor {
-            info: MonitorInfo {
-                id: "wayland".into(),
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 4,
-                },
-                scale_factor: 1.0,
-                primary: true,
-                work_area: None,
-            },
-            logical: Rect {
-                x: 0,
-                y: 0,
-                width: 4,
-                height: 4,
-            },
-        }];
-        let invalid = capture_spectacle_region(
-            &monitors,
-            Rect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 4,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(invalid, DesktopError::InvalidInput(_)));
-        let outside = capture_spectacle_region(
-            &monitors,
-            Rect {
-                x: 10,
-                y: 10,
-                width: 4,
-                height: 4,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(outside, DesktopError::Backend(_)));
-    }
-
-    #[test]
-    fn nested_compositor_markers_take_priority_over_inherited_kde_vars() {
-        use CaptureTool::{Grim, KWin};
-        assert_eq!(
-            CaptureTool::detect_from(
-                Some("KDE"),
-                Some("plasma"),
-                Some("true"),
-                Some("hyprland-token"),
-                None,
-            ),
-            Grim
-        );
-        assert_eq!(
-            CaptureTool::detect_from(
-                Some("KDE"),
-                Some("plasma"),
-                Some("true"),
-                None,
-                Some("/run/user/1000/sway.sock"),
-            ),
-            Grim
-        );
-        assert_eq!(
-            CaptureTool::detect_from(Some("KDE"), None, None, None, Some(" ")),
-            KWin
-        );
-    }
-
-    #[test]
-    fn kwin_dbus_errors_distinguish_availability_from_screen_errors() {
-        use zbus::fdo::Error as Fdo;
-        let unavailable = [
-            Fdo::ServiceUnknown("no service".into()),
-            Fdo::NameHasNoOwner("no owner".into()),
-            Fdo::NoReply("no reply".into()),
-            Fdo::Timeout("timeout".into()),
-            Fdo::TimedOut("timed out".into()),
-            Fdo::Disconnected("disconnected".into()),
-            Fdo::NoServer("no server".into()),
-            Fdo::IOError("io".into()),
-            Fdo::UnknownObject("unknown object".into()),
-            Fdo::UnknownInterface("unknown interface".into()),
-            Fdo::UnknownMethod("unknown method".into()),
-            Fdo::AccessDenied("access denied".into()),
-        ];
-        for error in unavailable {
-            let outcome = kwin_call_error(zbus::Error::FDO(Box::new(error)));
-            assert!(
-                matches!(outcome, KWinCallError::Failed(DesktopError::Unavailable(_))),
-                "{outcome:?}"
-            );
-        }
-        for name in [
-            "org.kde.KWin.ScreenShot2.Error.InvalidScreen",
-            "org.kde.KWin.ScreenShot2.Error.InvalidArgument",
-            "org.kde.KWin.ScreenShot2.Error.Cancelled",
-            "org.kde.KWin.ScreenShot2.Error.NoAuthorized",
-        ] {
-            assert!(
-                !kwin_dbus_unavailable_name(name),
-                "{name} must not be classified as service unavailability"
-            );
-        }
-        for name in [
-            "org.freedesktop.DBus.Error.ServiceUnknown",
-            "org.freedesktop.DBus.Error.NameHasNoOwner",
-            "org.freedesktop.DBus.Error.UnknownObject",
-            "org.freedesktop.DBus.Error.UnknownInterface",
-            "org.freedesktop.DBus.Error.UnknownMethod",
-            "org.freedesktop.DBus.Error.AccessDenied",
-        ] {
-            assert!(kwin_dbus_unavailable_name(name), "{name}");
-        }
-        let io = kwin_call_error(zbus::Error::InputOutput(std::sync::Arc::new(
-            std::io::Error::other("bus io"),
-        )));
-        assert!(
-            matches!(io, KWinCallError::Failed(DesktopError::Unavailable(_))),
-            "{io:?}"
-        );
-        let invalid_args = kwin_call_error(zbus::Error::FDO(Box::new(Fdo::InvalidArgs(
-            "bad screen".into(),
-        ))));
-        assert!(
-            matches!(
-                invalid_args,
-                KWinCallError::Failed(DesktopError::Backend(_))
-            ),
-            "{invalid_args:?}"
-        );
-        let protocol = kwin_call_error(zbus::Error::IncorrectType);
-        assert!(
-            matches!(protocol, KWinCallError::Failed(DesktopError::Backend(_))),
-            "{protocol:?}"
-        );
-    }
-    #[test]
-    fn only_availability_failures_trigger_runtime_fallback() {
-        assert!(kwin_error_is_unavailable(&DesktopError::Unavailable(
-            "KWin unavailable".into()
-        )));
-        for error in [
-            DesktopError::Backend("geometry changed".into()),
-            DesktopError::InvalidInput("bounds".into()),
-            DesktopError::StaleObservation(1),
-            DesktopError::Cancelled,
-        ] {
-            assert!(!kwin_error_is_unavailable(&error), "{error:?}");
-        }
-        let empty = Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 1,
-        };
-        assert!(sum_rects(std::iter::once(&empty), "test").is_err());
-    }
-
-    #[test]
-    fn only_capture_is_claimed() {
-        let caps = desktop().caps();
-        assert!(caps.capture);
-        assert!(!caps.input_injection && !caps.physical_input_monitoring);
-        assert!(!caps.capture_exclusion);
-    }
-}
+mod tests;
 
 /// Keep the requesting bus connection, portal session and PipeWire consumer
-/// together. All desktop clones share this owner. No restore token is saved.
-mod portal {
-    use std::os::fd::OwnedFd;
-    use std::process::Stdio;
-    use std::sync::Condvar;
-
-    use super::*;
-    use futures::StreamExt;
-    use tokio::io::{AsyncRead, AsyncReadExt};
-    use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath};
-
-    const SERVICE: &str = "org.freedesktop.portal.Desktop";
-    const ROOT: &str = "/org/freedesktop/portal/desktop";
-    const CAST: &str = "org.freedesktop.portal.ScreenCast";
-    const SESSION: &str = "org.freedesktop.portal.Session";
-    const FRAME_WAIT: Duration = Duration::from_secs(5);
-    const FRAME_LIMIT: usize = 128 * 1024 * 1024;
-    type Properties = HashMap<String, OwnedVariant>;
-
-    fn failed(error: impl std::fmt::Display) -> DesktopError {
-        DesktopError::Backend(format!("Wayland ScreenCast: {error}"))
-    }
-
-    fn unavailable(error: impl std::fmt::Display) -> DesktopError {
-        DesktopError::Unavailable(format!("Wayland ScreenCast: {error}"))
-    }
-
-    async fn signals(
-        bus: &Connection,
-        interface: &str,
-        member: &str,
-    ) -> zbus::Result<MessageStream> {
-        let rule = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(SERVICE)
-            .interface(interface)
-            .member(member)
-            .build()?;
-        MessageStream::for_match_rule(rule, bus, None).await
-    }
-
-    // Subscribe before the method call so even a synchronous portal response
-    // is queued. Match its actual request object and the method reply's sender.
-    async fn request(
-        bus: &Connection,
-        responses: &mut MessageStream,
-        method: &str,
-        body: &(impl Serialize + zbus::DynamicType),
-    ) -> Result<Properties, DesktopError> {
-        let reply = bus
-            .call_method(Some(SERVICE), ROOT, Some(CAST), method, body)
-            .await
-            .map_err(|e| {
-                if method == "CreateSession" {
-                    unavailable(e)
-                } else {
-                    failed(e)
-                }
-            })?;
-        let path: OwnedObjectPath = reply.body().deserialize().map_err(failed)?;
-        while let Some(response) = responses.next().await {
-            let response = response.map_err(failed)?;
-            let header = response.header();
-            if header.path() != Some(&path) || header.sender() != reply.header().sender() {
-                continue;
-            }
-            let (code, properties): (u32, Properties) =
-                response.body().deserialize().map_err(failed)?;
-            return match code {
-                0 => Ok(properties),
-                1 => Err(DesktopError::Cancelled),
-                _ => Err(failed(format!("{method} was denied (response {code})"))),
-            };
-        }
-        Err(failed("portal disconnected"))
-    }
-
-    struct Source {
-        target: String,
-        id: String,
-        position: Option<(i32, i32)>,
-        size: Option<(i32, i32)>,
-    }
-
-    impl Source {
-        fn from_reply(mut reply: Properties) -> Result<Self, DesktopError> {
-            let streams = reply
-                .remove("streams")
-                .ok_or_else(|| failed("missing streams"))?;
-            let mut streams: Vec<(u32, Properties)> = streams.try_into().map_err(failed)?;
-            if streams.len() != 1 {
-                return Err(failed("expected one shared monitor"));
-            }
-            let (node, mut props) = streams.pop().unwrap();
-            if let Some(kind) = props.remove("source_type")
-                && u32::try_from(kind).map_err(failed)? != 1
-            {
-                return Err(failed("expected a monitor source"));
-            }
-            let serial = props
-                .remove("pipewire-serial")
-                .map(u64::try_from)
-                .transpose()
-                .map_err(failed)?;
-            let id = props
-                .remove("id")
-                .map(String::try_from)
-                .transpose()
-                .map_err(failed)?
-                .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| format!("portal-{node}"));
-            let mut pair = |field| {
-                props
-                    .remove(field)
-                    .map(<(i32, i32)>::try_from)
-                    .transpose()
-                    .map_err(failed)
-            };
-            Ok(Self {
-                target: serial
-                    .map(|s| format!("target-object={s}"))
-                    .unwrap_or_else(|| format!("path={node}")),
-                id,
-                position: pair("position")?,
-                size: pair("size")?,
-            })
-        }
-
-        fn monitor(&self, width: u32, height: u32) -> MonitorInfo {
-            // The portal reports logical coordinates. Without the surrounding
-            // topology there is no physical offset to infer from this display's
-            // scale alone, so use the shared monitor's own pixel space.
-            MonitorInfo {
-                id: self.id.clone(),
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                scale_factor: match self.size {
-                    Some((w, h)) if w > 0 && h > 0 => f64::from(width) / f64::from(w),
-                    _ => 1.0,
-                },
-                primary: true,
-                work_area: None,
-            }
-        }
-
-        fn track(&self) -> Option<(Box<kwin::OutputWatcher>, String)> {
-            let position = self.position?;
-            let mut watcher = kwin::OutputWatcher::connect().ok()?;
-            let outputs = watcher.snapshot().ok()?;
-            let mut matching = outputs.iter().filter(|o| {
-                let rect = o.logical;
-                (rect.x, rect.y) == position
-                    && self
-                        .size
-                        .is_none_or(|size| size == (rect.width as i32, rect.height as i32))
-            });
-            let name = matching.next()?.name.clone();
-            matching.next().is_none().then(|| (Box::new(watcher), name))
-        }
-    }
-
-    fn tracked_monitor(
-        mut outputs: Vec<LogicalOutput>,
-        name: &str,
-        width: u32,
-        height: u32,
-    ) -> Result<MonitorInfo, DesktopError> {
-        let selected = outputs
-            .iter_mut()
-            .find(|o| o.name == name)
-            .ok_or_else(|| failed("shared monitor was disconnected"))?;
-        selected.native = (width, height);
-        selected.scale = f64::from(width) / f64::from(selected.logical.width);
-        let mut info = fallback_monitors_from_outputs(&outputs)?
-            .into_iter()
-            .find(|o| o.info.id == name)
-            .unwrap()
-            .info;
-        info.primary = true;
-        Ok(info)
-    }
-
-    struct Grant {
-        bus: Connection,
-        path: OwnedObjectPath,
-        closed: MessageStream,
-        source: Source,
-        remote: OwnedFd,
-    }
-
-    async fn authorize() -> Result<Grant, DesktopError> {
-        let bus = Connection::session().await.map_err(unavailable)?;
-        let mut responses = signals(&bus, "org.freedesktop.portal.Request", "Response")
-            .await
-            .map_err(unavailable)?;
-        let closed = signals(&bus, SESSION, "Closed")
-            .await
-            .map_err(unavailable)?;
-        let token = || Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()));
-        let options = HashMap::from([("handle_token", token()), ("session_handle_token", token())]);
-        let mut created = request(&bus, &mut responses, "CreateSession", &options).await?;
-        // The portal returns a string here, but subsequent calls require 'o'.
-        let value = created
-            .remove("session_handle")
-            .ok_or_else(|| failed("missing session handle"))?;
-        let path =
-            OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
-        let options = HashMap::from([
-            ("handle_token", token()),
-            ("types", Variant::from(1u32)),
-            ("multiple", Variant::from(false)),
-        ]);
-        request(&bus, &mut responses, "SelectSources", &(&path, options)).await?;
-        let options = HashMap::from([("handle_token", token())]);
-        let result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
-        let source = Source::from_reply(result)?;
-        let reply = bus
-            .call_method(
-                Some(SERVICE),
-                ROOT,
-                Some(CAST),
-                "OpenPipeWireRemote",
-                &(&path, Properties::new()),
-            )
-            .await
-            .map_err(failed)?;
-        let remote: zbus::OwnedFd = reply.body().deserialize().map_err(failed)?;
-        Ok(Grant {
-            bus,
-            path,
-            closed,
-            source,
-            remote: remote.into(),
-        })
-    }
-
-    struct Frame {
-        bytes: Vec<u8>,
-        width: u32,
-        height: u32,
-        started_at: Instant,
-    }
-
-    // PNG is self-framing, including across renegotiated PipeWire sizes. Read
-    // exact chunk lengths instead of scanning compressed pixels for a marker.
-    async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> Result<Frame, DesktopError> {
-        let mut bytes = vec![0; 8];
-        input.read_exact(&mut bytes).await.map_err(failed)?;
-        let started_at = Instant::now();
-        if bytes != b"\x89PNG\r\n\x1a\n" {
-            return Err(failed("invalid PNG signature"));
-        }
-        let (mut width, mut height) = (0, 0);
-        loop {
-            let mut chunk = [0; 8];
-            input.read_exact(&mut chunk).await.map_err(failed)?;
-            let length = u32::from_be_bytes(chunk[..4].try_into().unwrap()) as usize;
-            let end = bytes
-                .len()
-                .checked_add(length)
-                .and_then(|n| n.checked_add(12))
-                .filter(|n| *n <= FRAME_LIMIT)
-                .ok_or_else(|| failed("oversized PNG frame"))?;
-            let tag = &chunk[4..];
-            if (bytes.len() == 8) != (tag == b"IHDR") || (tag == b"IHDR" && length != 13) {
-                return Err(failed("invalid PNG header"));
-            }
-            bytes.extend_from_slice(&chunk);
-            let start = bytes.len();
-            bytes.resize(end, 0);
-            input
-                .read_exact(&mut bytes[start..])
-                .await
-                .map_err(failed)?;
-            if tag == b"IHDR" {
-                width = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap());
-                height = u32::from_be_bytes(bytes[start + 4..start + 8].try_into().unwrap());
-                if width == 0
-                    || height == 0
-                    || u64::from(width) * u64::from(height) > (FRAME_LIMIT / 4) as u64
-                {
-                    return Err(failed("invalid frame size"));
-                }
-            }
-            if tag == b"IEND" {
-                return Ok(Frame {
-                    bytes,
-                    width,
-                    height,
-                    started_at,
-                });
-            }
-        }
-    }
-
-    struct Latest {
-        frame: Mutex<Result<Arc<Frame>, String>>,
-        changed: Condvar,
-    }
-
-    impl Latest {
-        fn new() -> Self {
-            Self {
-                frame: Mutex::new(Err("screen sharing has not started".into())),
-                changed: Condvar::new(),
-            }
-        }
-
-        fn publish(&self, frame: Result<Frame, String>) {
-            *self.frame.lock().unwrap() = frame.map(Arc::new);
-            self.changed.notify_all();
-        }
-
-        #[cfg(test)]
-        fn next(&self, timeout: Duration) -> Result<Arc<Frame>, DesktopError> {
-            self.next_with(None, timeout)
-        }
-
-        fn next_after(
-            &self,
-            barrier: Instant,
-            timeout: Duration,
-        ) -> Result<Arc<Frame>, DesktopError> {
-            self.next_with(Some(barrier), timeout)
-        }
-
-        fn next_with(
-            &self,
-            barrier: Option<Instant>,
-            timeout: Duration,
-        ) -> Result<Arc<Frame>, DesktopError> {
-            let current = self.frame.lock().unwrap();
-            let before = current.as_ref().map_err(failed)?.clone();
-            let (frame, wait) = self
-                .changed
-                .wait_timeout_while(current, timeout, |frame| {
-                    frame.as_ref().is_ok_and(|f| {
-                        Arc::ptr_eq(f, &before) || barrier.is_some_and(|b| f.started_at < b)
-                    })
-                })
-                .unwrap();
-            if wait.timed_out() {
-                return Err(failed("timed out waiting for a fresh frame"));
-            }
-            frame.as_ref().cloned().map_err(failed)
-        }
-    }
-
-    async fn run(
-        latest: &Latest,
-        stop: &CancellationToken,
-        ready: &mpsc::SyncSender<Result<Source, DesktopError>>,
-    ) -> Result<(), DesktopError> {
-        let Grant {
-            bus,
-            path,
-            mut closed,
-            source,
-            remote,
-        } = tokio::time::timeout(CaptureTool::Portal.timeout(), authorize())
-            .await
-            .map_err(|_| failed("timed out waiting for screen sharing permission"))??;
-        // Command duplicates the CLOEXEC remote onto the child's stdin. This
-        // avoids changing descriptor flags in the multithreaded parent.
-        let mut child = tokio::process::Command::new("gst-launch-1.0")
-            .args([
-                "-q",
-                "pipewiresrc",
-                "fd=0",
-                &source.target,
-                "keepalive-time=250",
-                "!",
-                "videorate",
-                "drop-only=true",
-                "max-rate=8",
-                "!",
-                "videoconvert",
-                "!",
-                // PipeWire can send variable-rate buffers without durations.
-                // A concrete output rate lets videorate compute their duration
-                // instead of aborting on GNOME's 0/1 framerate.
-                "video/x-raw,format=RGB,framerate=8/1",
-                "!",
-                "pngenc",
-                "compression-level=1",
-                "!",
-                "fdsink",
-                "fd=1",
-                "sync=false",
-            ])
-            .stdin(Stdio::from(remote))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(failed)?;
-        let mut input = child.stdout.take().unwrap();
-        let result = tokio::select! {
-            biased;
-            _ = stop.cancelled() => Ok(()),
-            _ = async {
-                while let Some(Ok(message)) = closed.next().await {
-                    if message.header().path() == Some(&path) { break; }
-                }
-            } => Err(failed("screen sharing ended")),
-            result = async {
-                let mut first = Some(source);
-                loop {
-                    let frame = tokio::time::timeout(FRAME_WAIT, read_frame(&mut input)).await
-                        .map_err(|_| failed("PipeWire stream timed out"))??;
-                    latest.publish(Ok(frame));
-                    if let Some(source) = first.take() {
-                        ready.send(Ok(source)).map_err(|_| DesktopError::Cancelled)?;
-                    }
-                }
-            } => result,
-        };
-        latest.publish(Err(match &result {
-            Err(error) => error.to_string(),
-            Ok(()) => "screen sharing ended".into(),
-        }));
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(1),
-            bus.call_method(Some(SERVICE), &path, Some(SESSION), "Close", &()),
-        )
-        .await;
-        result
-    }
-
-    pub(super) struct Session {
-        source: Source,
-        tracked: Option<(Box<kwin::OutputWatcher>, String)>,
-        latest: Arc<Latest>,
-        stop: CancellationToken,
-        worker: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl Session {
-        pub(super) fn open() -> Result<Self, DesktopError> {
-            // Detect missing runtime plugins before asking the user to share.
-            let probe = output_within(
-                std::process::Command::new("gst-inspect-1.0").arg("pipewiresrc"),
-                FRAME_WAIT,
-            );
-            if !probe.is_ok_and(|result| {
-                result.status.success()
-                    && String::from_utf8_lossy(&result.stdout).contains("keepalive-time")
-            }) {
-                return Err(unavailable(CaptureTool::Portal.install_hint()));
-            }
-            let latest = Arc::new(Latest::new());
-            let shared = latest.clone();
-            let stop = CancellationToken::new();
-            let cancel = stop.clone();
-            let (ready, started) = mpsc::sync_channel(1);
-            let worker = std::thread::Builder::new()
-                .name("deskdive-screencast".into())
-                .spawn(move || {
-                    let result =
-                        capture_runtime().and_then(|rt| rt.block_on(run(&shared, &cancel, &ready)));
-                    if let Err(error) = result {
-                        let _ = ready.try_send(Err(error));
-                    }
-                })
-                .map_err(failed)?;
-            let source = started.recv().map_err(failed)??;
-            Ok(Self {
-                tracked: source.track(),
-                source,
-                latest,
-                stop,
-                worker: Some(worker),
-            })
-        }
-
-        pub(super) fn monitor(&mut self) -> Result<MonitorInfo, DesktopError> {
-            let (width, height) = {
-                let latest = self.latest.frame.lock().unwrap();
-                let frame = latest.as_ref().map_err(failed)?;
-                (frame.width, frame.height)
-            };
-            if let Some((watcher, name)) = &mut self.tracked {
-                tracked_monitor(watcher.snapshot()?, name, width, height)
-            } else {
-                Ok(self.source.monitor(width, height))
-            }
-        }
-
-        pub(super) fn frame(&self) -> Result<RgbaImage, DesktopError> {
-            let barrier = Instant::now();
-            decode_png(&self.latest.next_after(barrier, FRAME_WAIT)?.bytes)
-        }
-    }
-
-    impl Drop for Session {
-        fn drop(&mut self) {
-            self.stop.cancel();
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn image(value: u8) -> Vec<u8> {
-            let image = RgbaImage::from_pixel(4, 2, image::Rgba([value, 0, 0, 255]));
-            let mut buffer = std::io::Cursor::new(Vec::new());
-            image
-                .write_to(&mut buffer, image::ImageFormat::Png)
-                .unwrap();
-            buffer.into_inner()
-        }
-
-        #[tokio::test]
-        async fn frame_boundaries_and_malformed_headers() {
-            let first = image(3);
-            let second = image(4);
-            let bytes = [first.as_slice(), second.as_slice()].concat();
-            let mut input = bytes.as_slice();
-            assert_eq!(read_frame(&mut input).await.unwrap().bytes, first);
-            assert_eq!(read_frame(&mut input).await.unwrap().bytes, second);
-            assert!(read_frame(&mut input).await.is_err());
-            for bad in [
-                [&first[..33], b"\0\0\0\0IHDR\0\0\0\0"].concat(),
-                [&first[..33], b"\xff\xff\xff\xffIDAT"].concat(),
-                first[..first.len() - 1].to_vec(),
-            ] {
-                assert!(read_frame(&mut bad.as_slice()).await.is_err());
-            }
-        }
-
-        #[tokio::test]
-        async fn timeout_and_revocation_do_not_return_cached_pixels() {
-            let latest = Latest::new();
-            latest.publish(Ok(read_frame(&mut image(5).as_slice()).await.unwrap()));
-            assert!(latest.next(Duration::from_millis(5)).is_err());
-            latest.publish(Err("revoked".into()));
-            assert!(
-                latest
-                    .next(Duration::ZERO)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("revoked")
-            );
-        }
-
-        #[tokio::test]
-        async fn pre_barrier_frame_is_skipped_until_post_barrier_frame_arrives() {
-            let latest = Arc::new(Latest::new());
-            let mut old = read_frame(&mut image(7).as_slice()).await.unwrap();
-            let now = Instant::now();
-            old.started_at = now - Duration::from_millis(50);
-            latest.publish(Ok(old));
-            let barrier = now;
-            let pre_hide_in_flight = Frame {
-                started_at: now - Duration::from_millis(10),
-                ..read_frame(&mut image(8).as_slice()).await.unwrap()
-            };
-            let shared = latest.clone();
-            let waiter = tokio::task::spawn_blocking(move || {
-                shared.next_after(barrier, Duration::from_secs(2))
-            });
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            latest.publish(Ok(pre_hide_in_flight));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let clean = Frame {
-                started_at: barrier + Duration::from_millis(5),
-                ..read_frame(&mut image(9).as_slice()).await.unwrap()
-            };
-            latest.publish(Ok(clean));
-            let picked = waiter.await.unwrap().unwrap();
-            let img = decode_png(&picked.bytes).unwrap();
-            assert_eq!(img.get_pixel(0, 0).0, [9, 0, 0, 255]);
-        }
-
-        #[test]
-        fn selected_portal_source_tracks_scale_without_scaling_its_own_offset() {
-            let mut outputs = vec![
-                LogicalOutput {
-                    name: "left".into(),
-                    logical: Rect {
-                        x: 0,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                    },
-                    native: (3840, 2160),
-                    scale: 2.0,
-                },
-                LogicalOutput {
-                    name: "right".into(),
-                    logical: Rect {
-                        x: 1920,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                    },
-                    native: (1920, 1080),
-                    scale: 1.0,
-                },
-            ];
-            let right = tracked_monitor(outputs.clone(), "right", 1920, 1080).unwrap();
-            assert_eq!(right.bounds.x, 3840);
-            assert_eq!(right.scale_factor, 1.0);
-            outputs[1].logical.width = 1280;
-            outputs[1].logical.height = 720;
-            let right = tracked_monitor(outputs.clone(), "right", 1920, 1080).unwrap();
-            assert_eq!(right.bounds.x, 3840);
-            assert_eq!(right.scale_factor, 1.5);
-            outputs.pop();
-            assert!(tracked_monitor(outputs, "right", 1920, 1080).is_err());
-        }
-
-        // Exercise the actual D-Bus signatures and UNIX_FD handoff on a private
-        // bus. A passthrough process substitutes for the PipeWire decoder.
-        #[tokio::test]
-        async fn portal_roundtrip() {
-            use std::os::unix::fs::PermissionsExt;
-            use tokio::io::AsyncWriteExt;
-            const CHILD: &str = "DESKDIVE_TEST_PRIVATE_PORTAL";
-            if std::env::var_os(CHILD).is_none() {
-                let dir = tempfile::tempdir().unwrap();
-                for (name, script) in [
-                    ("gst-inspect-1.0", "echo keepalive-time"),
-                    (
-                        "gst-launch-1.0",
-                        r#"test "$3" = fd=0 && test "$4" = target-object=777 || exit 1
-case "$*" in
-    *video/x-raw,format=RGB,framerate=8/1*) exec /bin/cat ;;
-    *) exit 1 ;;
-esac"#,
-                    ),
-                ] {
-                    let file = dir.path().join(name);
-                    std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-                    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
-                }
-                // Isolate the mock from host service activation and local bus policies.
-                let config = dir.path().join("session.conf");
-                std::fs::write(
-                    &config,
-                    r#"<busconfig>
-                    <type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>
-                    <policy context="default">
-                        <allow send_destination="*"/><allow receive_sender="*"/>
-                        <allow own="org.freedesktop.portal.Desktop"/>
-                    </policy>
-                </busconfig>"#,
-                )
-                .unwrap();
-                let status = std::process::Command::new("dbus-run-session")
-                    .arg(format!("--config-file={}", config.display()))
-                    .arg("--")
-                    .arg(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "desktop::wayland::portal::tests::portal_roundtrip",
-                        "--test-threads=1",
-                        "-q",
-                    ])
-                    .env(CHILD, "1")
-                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-                    .env("XDG_CURRENT_DESKTOP", "GNOME")
-                    .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-                    .env_remove("SWAYSOCK")
-                    .status();
-                if status
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return;
-                }
-                assert!(status.unwrap().success());
-                return;
-            }
-
-            let bus = Connection::session().await.unwrap();
-            let mut messages = MessageStream::from(&bus);
-            bus.request_name(SERVICE).await.unwrap();
-            let (socket, pipe) = UnixStream::pair().unwrap();
-            pipe.set_nonblocking(true).unwrap();
-            let mut pipe = tokio::net::UnixStream::from_std(pipe).unwrap();
-            let client = tokio::task::spawn_blocking(WaylandDesktop::new);
-            let session = "/org/freedesktop/portal/desktop/session/test";
-            let server = async {
-                for method in [
-                    "CreateSession",
-                    "SelectSources",
-                    "Start",
-                    "OpenPipeWireRemote",
-                    "Close",
-                ] {
-                    let request = loop {
-                        let msg = messages.next().await.unwrap().unwrap();
-                        if msg.header().message_type() == zbus::message::Type::MethodCall {
-                            break msg;
-                        }
-                    };
-                    let header = request.header();
-                    assert_eq!(header.member().unwrap().as_str(), method);
-                    let mut response = HashMap::new();
-                    match method {
-                        "CreateSession" => {
-                            let options: Properties = request.body().deserialize().unwrap();
-                            assert!(options.contains_key("session_handle_token"));
-                            response.insert("session_handle", Variant::from(session));
-                        }
-                        "SelectSources" => {
-                            let (path, options): (OwnedObjectPath, Properties) =
-                                request.body().deserialize().unwrap();
-                            assert_eq!(path.as_str(), session);
-                            assert_eq!(u32::try_from(&options["types"]).unwrap(), 1);
-                            assert!(!bool::try_from(&options["multiple"]).unwrap());
-                        }
-                        "Start" => {
-                            let (_, _, _): (OwnedObjectPath, String, Properties) =
-                                request.body().deserialize().unwrap();
-                            let properties = HashMap::from([
-                                ("pipewire-serial", Variant::from(777u64)),
-                                ("size", Variant::from((2i32, 1i32))),
-                                ("source_type", Variant::from(1u32)),
-                            ]);
-                            response.insert("streams", Variant::from(vec![(42u32, properties)]));
-                        }
-                        "OpenPipeWireRemote" => {
-                            let (_, _): (OwnedObjectPath, Properties) =
-                                request.body().deserialize().unwrap();
-                            bus.reply(&header, &Fd::from(socket.as_fd())).await.unwrap();
-                            continue;
-                        }
-                        "Close" => {
-                            assert_eq!(header.path().unwrap().as_str(), session);
-                            bus.reply(&header, &()).await.unwrap();
-                            break;
-                        }
-                        _ => unreachable!(),
-                    }
-                    // Send the response before the method return, on purpose.
-                    let path =
-                        zbus::ObjectPath::try_from(format!("{ROOT}/request/{method}")).unwrap();
-                    bus.emit_signal(
-                        header.sender(),
-                        &path,
-                        "org.freedesktop.portal.Request",
-                        "Response",
-                        &(0u32, response),
-                    )
-                    .await
-                    .unwrap();
-                    bus.reply(&header, &path).await.unwrap();
-                }
-            };
-            let feed = async {
-                for value in (1..=255).cycle() {
-                    if pipe.write_all(&image(value)).await.is_err() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            let observe = async {
-                let desktop = client.await.unwrap().unwrap();
-                let first = desktop.observe(CaptureRequest::default()).await.unwrap();
-                let second = desktop
-                    .clone()
-                    .observe(CaptureRequest::default())
-                    .await
-                    .unwrap();
-                assert_eq!(first.monitors[0].scale_factor, 2.0);
-                assert_ne!(first.frame, second.frame);
-                tokio::task::spawn_blocking(move || drop(desktop))
-                    .await
-                    .unwrap();
-            };
-            tokio::time::timeout(Duration::from_secs(8), async {
-                tokio::select! {
-                    _ = async {tokio::join!(server, observe);} => (),
-                    _ = feed => panic!("consumer stopped"),
-                }
-            })
-            .await
-            .unwrap();
-        }
-    }
-}
+/// together. All desktop clones share this owner. Restoration is opt-in.
+mod portal;

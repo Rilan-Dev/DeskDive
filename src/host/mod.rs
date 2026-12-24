@@ -1,7 +1,9 @@
+pub mod external;
 pub mod ipc;
 pub mod local;
 pub mod observation;
 
+pub use external::*;
 pub use ipc::IpcHost;
 pub use local::LocalHost;
 
@@ -19,6 +21,27 @@ use crate::{
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
+/// Owner-authorized local read context. Never serialize the monotonic origin
+/// or the privacy policy to a client. Recheck the scope after async traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationAccess {
+    pub session_id: String,
+    pub binding: crate::surface::SurfaceBinding,
+    pub clock_origin: tokio::time::Instant,
+    pub generation_id: u64,
+    pub topology_revision: u64,
+    pub excluded_apps: Vec<String>,
+}
+
+/// Actual delivered pixels for a derived image. The Owner supplies the
+/// original observation stamp, surface geometry and source raster.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveredView {
+    pub view_id: crate::desktop::ViewId,
+    pub roi: Rect,
+    pub raster: (u32, u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReviewId(pub u64);
@@ -119,6 +142,9 @@ impl SubmissionOutcome {
                 label: preview.and_then(|p| p.label),
             }),
             ResultMsg::Block(outcome) => Self::Block(outcome),
+            ResultMsg::StillExported { .. } => Self::Rejected(Rejection::Invalid(
+                crate::control::STILL_EXPORT_UNAVAILABLE.into(),
+            )),
             ResultMsg::Failed(reason) => Self::Rejected(Rejection::Failed(reason)),
             ResultMsg::Nack {
                 reason,
@@ -139,6 +165,69 @@ impl SubmissionOutcome {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostAction {
+    #[default]
+    Automatic,
+    ClientManaged,
+}
+
+impl SubmitOptions {
+    pub(crate) fn validate(
+        self,
+        owner: Option<GrantOwner>,
+        update: &Update,
+    ) -> Result<(), HostError> {
+        use crate::{control::Action, models::Target};
+        if self == Self::default()
+            || owner == Some(GrantOwner::Mcp)
+                && matches!(
+                    update,
+                    Update::Ready(
+                        Action::Move {
+                            target: Target::Point(_)
+                        } | Action::Click {
+                            target: Target::Point(_),
+                            ..
+                        } | Action::Scroll {
+                            target: Target::Point(_),
+                            ..
+                        }
+                    )
+                )
+        {
+            return Ok(());
+        }
+        Err(HostError::Invalid(
+            "Submission options require an MCP point move, click or scroll".into(),
+        ))
+    }
+}
+
+impl PostAction {
+    fn is_automatic(&self) -> bool {
+        *self == Self::Automatic
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubmitOptions {
+    #[serde(skip_serializing_if = "PostAction::is_automatic")]
+    pub post_action: PostAction,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub return_observation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitReply {
+    pub outcome: SubmissionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<HostObservation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,10 +261,12 @@ pub struct ObserveToken {
     pub raw_digest: u128,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObserveResult {
     Full(HostObservation),
     Unchanged {
+        #[serde(with = "crate::decimal")]
         observation_id: u64,
         bounds: Rect,
         monitors: Vec<MonitorInfo>,
@@ -204,6 +295,12 @@ pub enum HostError {
 }
 
 pub trait Host: Send + Sync {
+    /// Optional IPC v2 extension. Probe before registration. A missing
+    /// extension never authorizes a legacy screenshot for a semantic read.
+    fn external(&self) -> Option<&dyn ExternalHost> {
+        None
+    }
+
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>>;
     fn observe(
         &self,
@@ -224,6 +321,25 @@ pub trait Host: Send + Sync {
         envelope: Envelope,
         update: Update,
     ) -> BoxFuture<'_, Result<SubmissionOutcome, HostError>>;
+    fn submit_with_options(
+        &self,
+        owner: Option<GrantOwner>,
+        envelope: Envelope,
+        update: Update,
+        options: SubmitOptions,
+    ) -> BoxFuture<'_, Result<SubmitReply, HostError>> {
+        Box::pin(async move {
+            if options != SubmitOptions::default() {
+                return Err(HostError::Unavailable(
+                    "Submission options unsupported".into(),
+                ));
+            }
+            Ok(SubmitReply {
+                outcome: self.submit(owner, envelope, update).await?,
+                observation: None,
+            })
+        })
+    }
     fn pause(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn resume(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), HostError>>;

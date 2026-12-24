@@ -23,6 +23,9 @@ use crate::{
     control::{Envelope, SessionResetOutcome, Update},
     desktop::{CaptureRequest, MonitorInfo, PointerState, Rect, WindowInfo},
 };
+pub(crate) use transport::Listener;
+#[cfg(unix)]
+pub(crate) use transport::resolve_endpoint;
 
 pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -34,13 +37,23 @@ pub struct IpcWireRequest {
 }
 
 /// Closed request set. Approvals and credential access stay local.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
+    ReadSessionEvents {
+        #[serde(default, with = "crate::decimal")]
+        after: u64,
+    },
+    /// Original v2 wire request, restricted to the six legacy locales.
     Status,
+    /// Keep the daemon's configured locale when the peer supports it.
     StatusCurrent,
     Prompt {
         text: String,
+    },
+    PromptWithReport {
+        text: String,
+        nonce: Uuid,
     },
     Observe(CaptureRequest),
     ObserveRoi {
@@ -59,6 +72,14 @@ pub enum IpcRequest {
         update: Update,
         #[serde(default)]
         owner: Option<GrantOwner>,
+    },
+    SubmitCapabilities,
+    SubmitWithOptions {
+        envelope: Envelope,
+        update: Update,
+        #[serde(default)]
+        owner: Option<GrantOwner>,
+        options: crate::host::SubmitOptions,
     },
     Pause,
     Resume,
@@ -106,16 +127,64 @@ pub enum IpcRequest {
     RecordStop,
     RecordStatus,
     Shutdown,
+    External(super::ExternalIpcRequest),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadSessionEvents { .. } => "IpcRequest::ReadSessionEvents",
+            Self::Status { .. } => "IpcRequest::Status",
+            Self::StatusCurrent { .. } => "IpcRequest::StatusCurrent",
+            Self::PromptWithReport { .. } => "IpcRequest::PromptWithReport",
+            Self::Prompt { .. } => "IpcRequest::Prompt",
+            Self::Observe { .. } => "IpcRequest::Observe",
+            Self::ObserveRoi { .. } => "IpcRequest::ObserveRoi",
+            Self::ObserveSince { .. } => "IpcRequest::ObserveSince",
+            Self::Submit { .. } => "IpcRequest::Submit",
+            Self::SubmitCapabilities { .. } => "IpcRequest::SubmitCapabilities",
+            Self::SubmitWithOptions { .. } => "IpcRequest::SubmitWithOptions",
+            Self::Pause { .. } => "IpcRequest::Pause",
+            Self::Resume { .. } => "IpcRequest::Resume",
+            Self::Stop { .. } => "IpcRequest::Stop",
+            Self::ResetSession { .. } => "IpcRequest::ResetSession",
+            Self::UpdateSettings { .. } => "IpcRequest::UpdateSettings",
+            Self::ReplayHistory { .. } => "IpcRequest::ReplayHistory",
+            Self::MemoryRead { .. } => "IpcRequest::MemoryRead",
+            Self::MemoryAppend { .. } => "IpcRequest::MemoryAppend",
+            Self::MemoryForget { .. } => "IpcRequest::MemoryForget",
+            Self::MemoryReload { .. } => "IpcRequest::MemoryReload",
+            Self::UplinkList { .. } => "IpcRequest::UplinkList",
+            Self::UplinkPrompt { .. } => "IpcRequest::UplinkPrompt",
+            Self::UplinkCancel { .. } => "IpcRequest::UplinkCancel",
+            Self::UplinkSteer { .. } => "IpcRequest::UplinkSteer",
+            Self::UplinkProgress { .. } => "IpcRequest::UplinkProgress",
+            Self::RecordStart { .. } => "IpcRequest::RecordStart",
+            Self::RecordStop { .. } => "IpcRequest::RecordStop",
+            Self::RecordStatus { .. } => "IpcRequest::RecordStatus",
+            Self::Shutdown { .. } => "IpcRequest::Shutdown",
+            Self::External { .. } => "IpcRequest::External",
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
+    SessionEvents(Vec<crate::session_events::SessionEvent>),
     Status(DaemonStatus),
     Accepted,
     CommandOutcome(crate::control::CommandOutcome),
+    PromptReport {
+        outcome: crate::control::CommandOutcome,
+        failure: Option<crate::control::FailureDetail>,
+    },
     Submitted(crate::host::SubmissionOutcome),
+    SubmitCapabilities {
+        options: bool,
+    },
+    SubmittedWithOptions(crate::host::SubmitReply),
     Planned {
         #[serde(default)]
         observation_id: Option<u64>,
@@ -163,6 +232,36 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
+    External(crate::host::ExternalReply),
+}
+
+impl std::fmt::Debug for IpcResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SessionEvents { .. } => "IpcResponse::SessionEvents",
+            Self::Status { .. } => "IpcResponse::Status",
+            Self::Accepted { .. } => "IpcResponse::Accepted",
+            Self::PromptReport { .. } => "IpcResponse::PromptReport",
+            Self::CommandOutcome { .. } => "IpcResponse::CommandOutcome",
+            Self::Submitted { .. } => "IpcResponse::Submitted",
+            Self::SubmitCapabilities { .. } => "IpcResponse::SubmitCapabilities",
+            Self::SubmittedWithOptions { .. } => "IpcResponse::SubmittedWithOptions",
+            Self::Planned { .. } => "IpcResponse::Planned",
+            Self::Busy { .. } => "IpcResponse::Busy",
+            Self::Observation { .. } => "IpcResponse::Observation",
+            Self::ObservationUnchanged { .. } => "IpcResponse::ObservationUnchanged",
+            Self::Settings { .. } => "IpcResponse::Settings",
+            Self::Reset { .. } => "IpcResponse::Reset",
+            Self::Memory { .. } => "IpcResponse::Memory",
+            Self::Uplinks { .. } => "IpcResponse::Uplinks",
+            Self::Prompted { .. } => "IpcResponse::Prompted",
+            Self::Steered { .. } => "IpcResponse::Steered",
+            Self::UplinkProgress { .. } => "IpcResponse::UplinkProgress",
+            Self::Recording { .. } => "IpcResponse::Recording",
+            Self::Error { .. } => "IpcResponse::Error",
+            Self::External { .. } => "IpcResponse::External",
+        })
+    }
 }
 
 pub trait DaemonIpc: Send + Sync {
@@ -217,6 +316,17 @@ impl LocalIpcClient {
     }
 
     async fn exchange(&self, request: IpcRequest) -> io::Result<IpcResponse> {
+        // Keep legacy v2 attach behavior. The extension also checks the
+        // endpoint modes before sending the registration or daemon nonce.
+        #[cfg(unix)]
+        if matches!(
+            request,
+            IpcRequest::External(_)
+                | IpcRequest::ReadSessionEvents { .. }
+                | IpcRequest::PromptWithReport { .. }
+        ) {
+            transport::check_endpoint(&self.endpoint)?;
+        }
         let mut stream = transport::connect(&self.endpoint).await?;
         let wire = IpcWireRequest {
             protocol_version: crate::host::IPC_PROTOCOL_VERSION,
@@ -231,11 +341,11 @@ impl DaemonIpc for LocalIpcClient {
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
             tokio::time::timeout(self.timeout, async {
-                if !matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent) {
+                if !matches!(request, IpcRequest::StatusCurrent) {
                     return self.exchange(request).await;
                 }
                 // Older v2 daemons close the stream on an unknown request variant.
-                match self.exchange(IpcRequest::StatusCurrent).await {
+                match self.exchange(request).await {
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -301,28 +411,45 @@ pub fn spawn_ipc_server(
     endpoint: impl Into<PathBuf>,
     server: DaemonServer,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
-    let mut listener = transport::Listener::bind(endpoint.into(), server.instance())?;
+    use crate::surface::{ConnectionScope, OwnerRestrictedListener, local::LocalListener};
+    let endpoint = endpoint.into();
+    let mut listener = transport::Listener::bind(endpoint.clone(), server.instance())?;
+    let mut controllers =
+        LocalListener::bind(&endpoint, ConnectionScope::Controller, server.instance())?;
+    let mut taps = server
+        .tap_enabled()
+        .then(|| LocalListener::bind(&endpoint, ConnectionScope::FrameTap, server.instance()))
+        .transpose()?;
     let cancel = server.cancellation_token();
     let guard = cancel.clone().drop_guard();
     let background = server.run_background();
     Ok(tokio::spawn(async move {
         let _guard = guard;
         let mut clients = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    clients.abort_all();
-                    background.await.map_err(io::Error::other)?;
-                    return Ok(());
-                },
-                Some(_) = clients.join_next() => {},
-                stream = listener.accept() => {
-                    let stream = stream?;
-                    clients.spawn(serve(stream, server.clone()));
+        // Listener errors also settle the Owner before the runtime is torn down.
+        let result = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    Some(_) = clients.join_next() => {},
+                    stream = controllers.accept() => {
+                        clients.spawn(server.clone().persistent(ConnectionScope::Controller,stream?));
+                    }
+                    stream = async { taps.as_mut().unwrap().accept().await }, if taps.is_some() => {
+                        clients.spawn(server.clone().persistent(ConnectionScope::FrameTap,stream?));
+                    }
+                    stream = listener.accept() => {
+                        let stream = stream?;
+                        clients.spawn(serve(stream, server.clone()));
+                    }
                 }
             }
-        }
+        }.await;
+        cancel.cancel();
+        clients.abort_all();
+        background.await.map_err(io::Error::other)?;
+        result
     }))
 }
 
@@ -367,15 +494,13 @@ async fn serve(
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         },
     };
-    // The original v2 Status predates Russian locale support.
+    // Keep the original v2 status shape and locale subset for legacy readers.
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
     let mut response = server.request(request).await;
-    if legacy_status_client
-        && let IpcResponse::Status(status) = &mut response
-        && status.settings.locale == crate::i18n::Locale::Ru
-    {
-        status.settings.locale = crate::i18n::Locale::En;
+    if legacy_status_client && let IpcResponse::Status(status) = &mut response {
+        status.settings.locale = status.settings.legacy_locale();
+        status.still_export = None;
     }
     let result = send(&mut stream, &response, MAX_RESPONSE).await;
     if shutdown && response == IpcResponse::Accepted {

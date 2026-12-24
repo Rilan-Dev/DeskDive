@@ -1,4 +1,4 @@
-//! All three layered windows and the message pump live on the HUD thread.
+//! All layered windows and the message pump live on the HUD thread.
 
 use std::{
     cell::RefCell,
@@ -30,18 +30,28 @@ use windows_sys::{
     core::{PCWSTR, w},
 };
 
+use super::hud_snapshot::Exclusion;
 use super::native::{Surfaces, UiInput};
 use super::*;
 use crate::desktop::win32::{
-    PILL_PROPERTY, exclude_from_capture,
+    CaptureGuard, PILL_PROPERTY, REVIEW_SCROLL_HIT, ReviewScrollHit, VISIBILITY_HOOK,
+    capture_excluded, exclude_from_capture,
     gdi::{Dib, PhysicalPixels},
-    is_own_input, take_overlay_press,
+    is_own_input, reserve_clean_capture, take_overlay_press, take_overlay_wheel,
 };
 
 const CLASS: PCWSTR = w!("DeskDive.Layer");
 
 fn backend(error: io::Error) -> OverlayError {
     OverlayError::Backend(error.to_string())
+}
+
+fn flush() -> ResultOf<()> {
+    let result = unsafe { DwmFlush() };
+    if result < 0 {
+        return Err(OverlayError::Backend(format!("DwmFlush: {result:#x}")));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -133,10 +143,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_MOUSEWHEEL if (pill || panel) && !is_own_input() => {
-            let rows = -i32::from((wp >> 16) as i16).signum();
+            let delta = (wp >> 16) as i16;
+            let rows = -i32::from(delta).signum();
             if panel {
                 emit(UiInput::PanelScroll(rows));
-            } else if PENDING.with_borrow(|s| s.face == Some(FaceKind::Trusted)) {
+            } else if PENDING.with_borrow(|s| s.face == Some(FaceKind::Trusted))
+                && take_overlay_wheel(hwnd, x, y, delta)
+            {
                 emit(UiInput::CardScroll(rows));
             }
         }
@@ -192,13 +205,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             emit(UiInput::CancelDrag);
         }
         WM_RBUTTONUP if pill && !is_own_input() => emit(UiInput::TogglePanel),
-        WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
+        WM_CHAR if pill && !is_own_input() && unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Redraw));
         }
-        WM_CLOSE => PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Escape)),
+        WM_CLOSE if pill || panel => emit(UiInput::Escape),
+        WM_CLOSE => return 0,
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     0
@@ -211,13 +225,22 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(extra: WINDOW_EX_STYLE) -> Result<Self, OverlayError> {
+    fn new(style: WINDOW_STYLE) -> Result<Self, OverlayError> {
+        Self::create(style, false)
+    }
+
+    fn create(style: WINDOW_STYLE, protect_first: bool) -> Result<Self, OverlayError> {
+        let base = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT;
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | extra,
+                if protect_first {
+                    base
+                } else {
+                    base | WS_EX_LAYERED
+                },
                 CLASS,
                 null(),
-                WS_POPUP,
+                WS_POPUP | style,
                 0,
                 0,
                 1,
@@ -233,11 +256,35 @@ impl Layer {
                 io::Error::last_os_error().to_string(),
             ));
         }
-        Ok(Self {
+        let layer = Self {
             hwnd,
             dib: None,
             bounds: None,
-        })
+        };
+        // Windows 10 can report ERROR_NOT_ENOUGH_MEMORY (8) for
+        // WDA on a pre-layered popup. Set it on the still-hidden plain
+        // popup first. The actual layered surface still needs pixel proof.
+        if protect_first {
+            unsafe {
+                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                    return Err(backend(io::Error::last_os_error()));
+                }
+                SetLastError(0);
+                if SetWindowLongW(hwnd, GWL_EXSTYLE, (base | WS_EX_LAYERED) as i32) == 0
+                    && GetLastError() != 0
+                {
+                    return Err(backend(io::Error::last_os_error()));
+                }
+                if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED == 0
+                    || !capture_excluded(hwnd)
+                {
+                    return Err(OverlayError::Unavailable(
+                        "Layer affinity not retained".into(),
+                    ));
+                }
+            }
+        }
+        Ok(layer)
     }
 
     fn passthrough(&self, pass: bool) -> ResultOf<()> {
@@ -381,13 +428,106 @@ impl Drop for Layer {
     }
 }
 
+// A successful setter alone does not establish that layered GDI reads omit
+// these windows. Test only opaque calibration pixels before any HUD paint.
+fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<bool> {
+    let _guard = reserve_clean_capture().map_err(backend)?;
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 3,
+        height: 1,
+    };
+    let before = Dib::capture(area).map_err(backend)?;
+    let mut pixel = Pixmap::new(1, 1).unwrap();
+    for (x, layer) in layers.iter_mut().enumerate() {
+        let [r, g, b, _] = before.get_pixel(x as u32, 0).0;
+        pixel.data_mut().copy_from_slice(&[!r, !g, !b, 255]);
+        layer.draw(
+            &pixel,
+            Rect {
+                x: x as i32,
+                width: 1,
+                ..area
+            },
+            None,
+        )?;
+    }
+    for layer in &layers {
+        unsafe { ShowWindow(layer.hwnd, SW_SHOWNOACTIVATE) };
+    }
+    let observed = flush().and_then(|()| Dib::capture(area).map_err(backend));
+    let verified = layers
+        .iter()
+        .all(|l| unsafe { IsWindowVisible(l.hwnd) != 0 && capture_excluded(l.hwnd) });
+    for layer in layers {
+        unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+    }
+    flush()?;
+    Ok(verified && observed? == before)
+}
+
+// Retry only a complete affinity failure. A mixed readback or failed pixel
+// probe must stay on the original hide path. Publish all three HWNDs together.
+fn retry_unprotected<T>(
+    original: T,
+    initial: Exclusion,
+    retry: impl FnOnce() -> ResultOf<T>,
+) -> (T, Exclusion) {
+    if initial == Exclusion::None
+        && let Ok(verified) = retry()
+    {
+        return (verified, Exclusion::All);
+    }
+    (original, initial)
+}
+
+// Never trust WDA readback alone. Establish a non-black positive control
+// underneath the three candidate layers. A black mask must not pass as
+// transparent even on a completely black desktop.
+fn protected_layers() -> ResultOf<(Layer, Layer, Layer)> {
+    let _guard = reserve_clean_capture().map_err(backend)?;
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 3,
+        height: 1,
+    };
+    let mut backing = Layer::new(WS_DISABLED)?;
+    let mut marker = Pixmap::new(3, 1).unwrap();
+    marker
+        .data_mut()
+        .copy_from_slice(&[37, 157, 211, 255, 214, 127, 61, 255, 93, 204, 43, 255]);
+    backing.draw(&marker, area, None)?;
+    unsafe { ShowWindow(backing.hwnd, SW_SHOWNOACTIVATE) };
+    flush()?;
+    if Dib::capture(area).map_err(backend)?.as_raw().as_slice() != marker.data() {
+        return Err(OverlayError::Unavailable(
+            "HUD control pixels not visible".into(),
+        ));
+    }
+    let mut canvas = Layer::create(WS_DISABLED, true)?;
+    let mut pill = Layer::create(0, true)?;
+    let mut panel = Layer::create(0, true)?;
+    if !verify_exclusion([&mut canvas, &mut pill, &mut panel])?
+        || Dib::capture(area).map_err(backend)?.as_raw().as_slice() != marker.data()
+    {
+        return Err(OverlayError::Unavailable("HUD pixels not excluded".into()));
+    }
+    drop(backing);
+    flush()?;
+    Ok((canvas, pill, panel))
+}
+
 pub(super) struct Windows {
     canvas: Layer,
+    passive: Option<Layer>,
     pill: Layer,
     panel: Layer,
+    capture_guard: Option<CaptureGuard>,
     panel_visible: bool,
     wake: Arc<Mutex<isize>>,
-    excluded: bool,
+    exclusion: Exclusion,
     visible: bool,
     target: Option<HWND>,
     pixels: PhysicalPixels,
@@ -411,17 +551,20 @@ impl Windows {
                 ));
             }
         }
-        let canvas = Layer::new(WS_EX_TRANSPARENT)?;
-        let pill = Layer::new(WS_EX_TRANSPARENT)?;
-        let panel = Layer::new(WS_EX_TRANSPARENT)?;
+        let mut canvas = Layer::new(WS_DISABLED)?;
+        let mut pill = Layer::new(0)?;
+        let mut panel = Layer::new(0)?;
+        let exclusion = Exclusion::verify(
+            [canvas.hwnd, pill.hwnd, panel.hwnd].map(exclude_from_capture),
+            || verify_exclusion([&mut canvas, &mut pill, &mut panel]).unwrap_or(false),
+        );
+        let ((canvas, pill, panel), exclusion) =
+            retry_unprotected((canvas, pill, panel), exclusion, protected_layers);
         for hwnd in [pill.hwnd, panel.hwnd] {
             if unsafe { SetPropW(hwnd, PILL_PROPERTY, hwnd) } == 0 {
                 return Err(backend(io::Error::last_os_error()));
             }
         }
-        let excluded = exclude_from_capture(canvas.hwnd)
-            & exclude_from_capture(pill.hwnd)
-            & exclude_from_capture(panel.hwnd);
         PENDING.with_borrow_mut(|s| {
             s.pill = pill.hwnd;
             s.panel = panel.hwnd;
@@ -429,14 +572,54 @@ impl Windows {
         Ok(Self {
             wake: Arc::new(Mutex::new(canvas.hwnd as isize)),
             canvas,
+            passive: None,
+            capture_guard: None,
             pill,
             panel,
             panel_visible: false,
-            excluded,
+            exclusion,
             visible: false,
             target: None,
             pixels,
         })
+    }
+
+    fn withdraw_annotations(&mut self) -> ResultOf<()> {
+        if self.passive.take().is_some() && self.visible {
+            flush()?;
+            if self.exclusion == Exclusion::All {
+                self.capture_guard = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_exclusion(&mut self) -> ResultOf<()> {
+        if self.exclusion == Exclusion::All && !self.capture_excluded()? {
+            // A failed readback revokes the original pixel proof. Remain on
+            // full-HUD hiding until a new set of windows passes the probe.
+            self.exclusion = Exclusion::Mixed;
+            if let Some(bounds) = self.canvas.bounds {
+                hud_snapshot::update(bounds, self.exclusion, None, None, false, None);
+            }
+            if self.visible && self.capture_guard.is_none() {
+                self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn show_layers(&self, command: SHOW_WINDOW_CMD) {
+        unsafe {
+            ShowWindow(self.canvas.hwnd, command);
+            if let Some(layer) = &self.passive {
+                ShowWindow(layer.hwnd, command);
+            }
+            ShowWindow(self.pill.hwnd, command);
+            if self.panel_visible {
+                ShowWindow(self.panel.hwnd, command);
+            }
+        }
     }
 
     fn focus_editor(&self) -> Result<(), OverlayError> {
@@ -451,9 +634,51 @@ impl Windows {
         }
         Ok(())
     }
+
+    fn set_scroll_hit(&self, hit: Option<(u64, Rect)>, desktop_review: bool) {
+        let window = self.pill.hwnd as usize;
+        if let Ok(mut displayed) = REVIEW_SCROLL_HIT.lock() {
+            // Native::acknowledge_layout re-registers the still-current card
+            // after the final restore, including when no repaint was needed.
+            if let Some((presentation_id, viewport)) = hit.filter(|_| {
+                self.visible
+                    && self.passive.is_none()
+                    && PENDING.with_borrow(|s| s.face == Some(FaceKind::Trusted))
+            }) {
+                *displayed = Some(ReviewScrollHit {
+                    window,
+                    presentation_id,
+                    viewport,
+                    desktop_review,
+                });
+            } else if displayed.is_some_and(|hit| hit.window == window) {
+                *displayed = None;
+            }
+        }
+    }
 }
 
 impl Surfaces for Windows {
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        flush()?;
+        if unsafe { IsWindowVisible(self.pill.hwnd) } == 0 {
+            return Err(OverlayError::sharing_unavailable());
+        }
+        Ok(())
+    }
+
+    fn clean_recording(&self) -> bool {
+        hud_snapshot::clean_recording()
+    }
+
+    fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
+        self.set_scroll_hit(hit, true);
+    }
+
+    fn permission_scroll_hit(&mut self, hit: (u64, Rect)) {
+        self.set_scroll_hit(Some(hit), false);
+    }
+
     fn supports_partial_canvas_updates(&self) -> bool {
         true
     }
@@ -490,6 +715,46 @@ impl Surfaces for Windows {
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         crate::desktop::win32::enumerate_monitors()
             .map_err(|e| OverlayError::Backend(e.to_string()))
+    }
+
+    fn draw_with_annotations(
+        &mut self,
+        u: DrawUpdate<'_>,
+        annotations: Option<&Pixmap>,
+    ) -> ResultOf<()> {
+        self.refresh_exclusion()?;
+        let Some(pixels) = annotations else {
+            self.withdraw_annotations()?;
+            return self.draw_update(u);
+        };
+        if self.exclusion != Exclusion::All
+            || u.face == FaceKind::Trusted
+            || hud_snapshot::clean_recording()
+        {
+            self.withdraw_annotations()?;
+            return Err(OverlayError::Unavailable(
+                "Passive annotations unavailable".into(),
+            ));
+        }
+        self.review_scroll_hit(None);
+        let upload = self.passive.is_none() || (u.canvas.is_some() && u.damage.is_none());
+        let workspace = u.workspace;
+        if self.passive.is_none() {
+            self.passive = Some(Layer::new(WS_DISABLED)?);
+        }
+        if upload {
+            self.passive
+                .as_mut()
+                .unwrap()
+                .draw(pixels, workspace, None)?;
+        }
+        self.draw_update(u)?;
+        if self.visible && self.capture_guard.is_none() {
+            self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+            unsafe { ShowWindow(self.passive.as_ref().unwrap().hwnd, SW_SHOWNOACTIVATE) };
+            flush()?;
+        }
+        Ok(())
     }
 
     fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
@@ -544,17 +809,24 @@ impl Surfaces for Windows {
         });
         super::hud_snapshot::update(
             u.workspace,
-            self.excluded,
-            (u.pill_dirty || pill_changed).then_some((u.pill_bounds, u.pill)),
+            if self.passive.is_some() {
+                Exclusion::TrustedOnly
+            } else {
+                self.exclusion
+            },
+            Some((u.pill_bounds, u.pill)),
             u.panel.map(|(img, b)| (b, img)),
             u.panel.is_none(),
-            u.canvas.map(|img| (u.workspace, img)),
+            u.recording_canvas.map(|img| (u.workspace, img)),
         );
         Ok(())
     }
 
     fn capture_excluded(&self) -> Result<bool, OverlayError> {
-        Ok(self.excluded)
+        Ok(self.exclusion == Exclusion::All
+            && [self.canvas.hwnd, self.pill.hwnd, self.panel.hwnd]
+                .into_iter()
+                .all(capture_excluded))
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
@@ -583,40 +855,43 @@ impl Surfaces for Windows {
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+        if !visible {
+            self.review_scroll_hit(None);
+        }
         if self.visible == visible {
             return Ok(());
         }
-        // Restoring after an observation can show the unexcluded HUD without a repaint.
-        if visible
-            && !self.excluded
-            && let Some(workspace) = self.canvas.bounds
-            && super::hud_snapshot::overlay_excluded().is_none()
-        {
-            super::hud_snapshot::update(workspace, self.excluded, None, None, false, None);
-        }
-        let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        unsafe {
-            ShowWindow(self.canvas.hwnd, command);
-            ShowWindow(self.pill.hwnd, command);
-            if self.panel_visible {
-                ShowWindow(self.panel.hwnd, command);
-            }
-        }
-        self.visible = visible;
+        // Temporary capture hides must not clear the recording policy or the
+        // retained DrawUpdate. The last restore often requires no repaint.
         if !visible {
-            super::hud_snapshot::clear();
-        }
-        if !visible && !self.excluded {
-            // Without native exclusion, wait for the compositor before the
-            // caller acquires the desktop DC for capture.
-            let result = unsafe { DwmFlush() };
-            if result < 0 {
-                // A failed hide must not strand the HUD off screen.
-                let _ = self.set_visible(true);
-                return Err(OverlayError::Backend(format!("DwmFlush: {result:#x}")));
+            self.show_layers(SW_HIDE);
+            if let Err(error) = flush() {
+                self.show_layers(SW_SHOWNOACTIVATE);
+                return Err(error);
             }
-        } else if visible && self.target.is_some() {
+            self.visible = false;
+            self.capture_guard = None;
+            return Ok(());
+        }
+        self.refresh_exclusion()?;
+        let declined = self.passive.is_some()
+            && (self.exclusion != Exclusion::All || hud_snapshot::clean_recording());
+        if declined {
+            self.passive = None;
+        }
+        if self.passive.is_some() || self.exclusion != Exclusion::All {
+            self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+        }
+        self.show_layers(SW_SHOWNOACTIVATE);
+        self.visible = true;
+        flush()?;
+        if self.target.is_some() {
             self.focus_editor()?;
+        }
+        if declined {
+            return Err(OverlayError::Unavailable(
+                "Passive annotations unavailable".into(),
+            ));
         }
         Ok(())
     }
@@ -669,6 +944,9 @@ impl Surfaces for Windows {
 
 impl Drop for Windows {
     fn drop(&mut self) {
+        self.review_scroll_hit(None);
+        let _ = self.set_visible(false);
+        *VISIBILITY_HOOK.lock().unwrap() = None;
         super::hud_snapshot::clear();
         *self.wake.lock().unwrap() = 0;
         let _ = self.set_editing(false);
@@ -679,6 +957,106 @@ impl Drop for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_replace_a_fully_unprotected_hud_after_successful_verification() {
+        let original = [1, 2, 3];
+        let replacement = [4, 5, 6];
+        assert_eq!(
+            retry_unprotected(original, Exclusion::None, || Ok(replacement)),
+            (replacement, Exclusion::All)
+        );
+        assert_eq!(
+            retry_unprotected(original, Exclusion::None, || Err(
+                OverlayError::Unavailable("control pixels missing".into())
+            )),
+            (original, Exclusion::None)
+        );
+        for state in [Exclusion::All, Exclusion::Mixed, Exclusion::TrustedOnly] {
+            assert_eq!(
+                retry_unprotected(original, state, || panic!("unexpected second probe")),
+                (original, state)
+            );
+        }
+    }
+
+    // Run on the same interactive desktop before and after the change.
+    // On affected hosts the pre-layered window returns error 8 on WDA set.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop supporting affinity before layering"]
+    fn protected_hud_uses_native_capture_until_a_layer_loses_affinity() {
+        let mut windows = Windows::new().unwrap();
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Native);
+        assert!(
+            verify_exclusion([&mut windows.canvas, &mut windows.pill, &mut windows.panel,])
+                .unwrap()
+        );
+
+        // Simulate one unprotected surface. No trusted content is painted.
+        windows.panel = Layer::new(0).unwrap();
+        windows.refresh_exclusion().unwrap();
+        assert_eq!(windows.capture_strategy().unwrap(), CaptureStrategy::Hide);
+    }
+
+    #[tokio::test]
+    async fn scroll_registration_returns_only_with_the_acknowledged_review() {
+        let hud = NativeOverlay::with_options(HudOptions {
+            share_annotations: true,
+            ..Default::default()
+        })
+        .or_else(|_| NativeOverlay::new())
+        .unwrap();
+        let prompt = ReviewPrompt {
+            review_id: 1,
+            presentation_id: 81,
+            details: Arc::new(ReviewDetails {
+                action: ReviewAction::Move,
+                target: None,
+                application: None,
+                display: None,
+                effect: Some("long detail ".repeat(240)),
+            }),
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        let mut scene = Scene {
+            revision: 1,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            pill: PillState::Reviewing(prompt.clone()),
+            shapes: Vec::new(),
+        };
+        hud.present_hud(
+            scene.clone(),
+            HudContext {
+                presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+                    prompt,
+                    preview: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let displayed = || *REVIEW_SCROLL_HIT.lock().unwrap();
+        let hit = displayed().unwrap();
+        assert_eq!(hit.presentation_id, 81);
+        hud.hide_for_capture().await.unwrap();
+        hud.hide_for_capture().await.unwrap();
+        hud.restore_after_capture().await.unwrap();
+        assert!(displayed().is_none());
+        hud.restore_after_capture().await.unwrap();
+        assert!(displayed() == Some(hit));
+        scene.pill = PillState::Ready;
+        scene.shapes.push(OverlayShape::Box {
+            bounds: scene.bounds,
+        });
+        hud.present(scene).await.unwrap();
+        assert!(displayed().is_none());
+    }
 
     #[test]
     fn mouse_up_finishes_drag_before_capture_change() {

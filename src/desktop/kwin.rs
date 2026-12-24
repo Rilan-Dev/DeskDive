@@ -17,6 +17,7 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
+use super::xdg::parse_desktop_entry_section;
 use super::{DesktopError, Rect};
 
 pub const KWIN_DESKTOP_FILE: &str = "deskdive.desktop";
@@ -80,48 +81,16 @@ fn current_exe() -> Result<PathBuf, DesktopError> {
 }
 
 fn desktop_entry_paths_from(data_home: &Path, data_dirs: Option<&str>) -> Vec<PathBuf> {
-    let mut paths = vec![data_home.join("applications").join(KWIN_DESKTOP_FILE)];
-    let data_dirs = data_dirs
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("/usr/local/share:/usr/share");
-    for dir in data_dirs.split(':') {
-        let dir = dir.trim();
-        if dir.is_empty() {
-            continue;
-        }
-        let base = PathBuf::from(dir);
-        if !base.is_absolute() {
-            continue;
-        }
-        let path = base.join("applications").join(KWIN_DESKTOP_FILE);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
-fn resolve_data_home(
-    xdg_data_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Result<PathBuf, DesktopError> {
-    if let Some(dir) = xdg_data_home
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return Ok(dir);
-    }
-    let home = home
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| unavailable("HOME is unset; cannot locate desktop entries"))?;
-    Ok(PathBuf::from(home).join(".local/share"))
+    super::xdg::application_dirs_from(data_home, data_dirs)
+        .into_iter()
+        .map(|dir| dir.join(KWIN_DESKTOP_FILE))
+        .collect()
 }
 
 fn env_data_home() -> Result<PathBuf, DesktopError> {
     let xdg = std::env::var_os("XDG_DATA_HOME");
     let home = std::env::var_os("HOME");
-    resolve_data_home(xdg.as_deref(), home.as_deref())
+    super::xdg::resolve_data_home(xdg.as_deref(), home.as_deref())
 }
 
 pub fn desktop_entry_path() -> Result<PathBuf, DesktopError> {
@@ -254,31 +223,6 @@ fn exec_matches_in(raw: &str, exe: &Path, path_env: Option<&OsStr>) -> bool {
 fn exec_matches(raw: &str, exe: &Path) -> bool {
     let path_env = std::env::var_os("PATH");
     exec_matches_in(raw, exe, path_env.as_deref())
-}
-
-fn parse_desktop_entry_section(content: &str) -> Option<BTreeMap<String, String>> {
-    let mut in_desktop = false;
-    let mut saw_desktop = false;
-    let mut values = BTreeMap::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_desktop = trimmed == "[Desktop Entry]";
-            if in_desktop {
-                saw_desktop = true;
-            }
-            continue;
-        }
-        if !in_desktop || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            values
-                .entry(key.trim().to_owned())
-                .or_insert_with(|| value.trim().to_owned());
-        }
-    }
-    saw_desktop.then_some(values)
 }
 
 fn merge_desktop_entry(
@@ -664,6 +608,50 @@ pub(crate) struct LogicalOutput {
     pub scale: f64,
 }
 
+impl LogicalOutput {
+    /// wl_output modes are untransformed. xdg-output sizes already include
+    /// the transform and are rounded to whole compositor units.
+    pub(crate) fn from_mode(
+        name: String,
+        (x, y): (i32, i32),
+        size: Option<(u32, u32)>,
+        mode: Option<(u32, u32)>,
+        quarter_turn: bool,
+        integer_scale: u32,
+    ) -> Result<Self, DesktopError> {
+        let scale = integer_scale.max(1);
+        let native = match mode {
+            Some((w, h)) if quarter_turn => (h, w),
+            Some(mode) => mode,
+            None => {
+                let (w, h) = size.unwrap_or_default();
+                (w.saturating_mul(scale), h.saturating_mul(scale))
+            }
+        };
+        let (width, height) = size.unwrap_or_else(|| {
+            let logical = |pixels| (f64::from(pixels) / f64::from(scale)).round() as u32;
+            (logical(native.0), logical(native.1))
+        });
+        let logical = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let scale = logical.output_scale(native).ok_or_else(|| {
+            unavailable(format!(
+                "Wayland output {name} has inconsistent logical and native geometry"
+            ))
+        })?;
+        Ok(Self {
+            name,
+            logical,
+            native,
+            scale,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DiscoveryOutput {
     global_name: u32,
@@ -997,41 +985,14 @@ fn logical_outputs(outputs: &[DiscoveryOutput]) -> Result<Vec<LogicalOutput>, De
         let Some((width, height)) = output.size.filter(|(w, h)| *w > 0 && *h > 0) else {
             continue;
         };
-        let (native_width, native_height) = match output.mode {
-            Some((w, h)) if output.quarter_turn => (h.max(0) as u32, w.max(0) as u32),
-            Some((w, h)) => (w.max(0) as u32, h.max(0) as u32),
-            None => {
-                let scale = f64::from(output.integer_scale.max(1));
-                (
-                    (f64::from(width) * scale).round() as u32,
-                    (f64::from(height) * scale).round() as u32,
-                )
-            }
-        };
-        if native_width == 0 || native_height == 0 {
-            return Err(unavailable(format!(
-                "KWin output {name} reports an invalid native size {native_width}x{native_height}"
-            )));
-        }
-        let sx = f64::from(native_width) / f64::from(width);
-        let sy = f64::from(native_height) / f64::from(height);
-        let scale = (sx + sy) / 2.0;
-        if !scale.is_finite() || scale <= 0.0 || (sx - sy).abs() > 0.1 {
-            return Err(unavailable(format!(
-                "KWin output {name} has inconsistent logical and native geometry"
-            )));
-        }
-        live.push(LogicalOutput {
-            name: name.clone(),
-            logical: Rect {
-                x,
-                y,
-                width: width as u32,
-                height: height as u32,
-            },
-            native: (native_width, native_height),
-            scale,
-        });
+        live.push(LogicalOutput::from_mode(
+            name.clone(),
+            (x, y),
+            Some((width as u32, height as u32)),
+            output.mode.map(|(w, h)| (w.max(0) as u32, h.max(0) as u32)),
+            output.quarter_turn,
+            output.integer_scale.max(1) as u32,
+        )?);
     }
     if live.is_empty() {
         return Err(unavailable(
@@ -1318,28 +1279,6 @@ mod tests {
     }
 
     #[test]
-    fn relative_xdg_data_home_is_ignored() {
-        assert_eq!(
-            resolve_data_home(
-                Some(OsStr::new("relative/data")),
-                Some(OsStr::new("/home/me"))
-            )
-            .unwrap(),
-            PathBuf::from("/home/me/.local/share")
-        );
-        assert_eq!(
-            resolve_data_home(Some(OsStr::new("/data/home")), Some(OsStr::new("/home/me")))
-                .unwrap(),
-            PathBuf::from("/data/home")
-        );
-        assert_eq!(
-            resolve_data_home(Some(OsStr::new("")), Some(OsStr::new("/home/me"))).unwrap(),
-            PathBuf::from("/home/me/.local/share")
-        );
-        assert!(resolve_data_home(None, None).is_err());
-    }
-
-    #[test]
     fn user_entry_shadows_a_system_entry_even_when_broken() {
         let dir = tempfile::tempdir().unwrap();
         let user = dir.path().join("user/deskdive.desktop");
@@ -1430,6 +1369,11 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].native, (1080, 1920));
         assert_eq!(live[0].scale, 1.5);
+        attached[0].mode = Some((2560, 1440));
+        attached[0].size = Some((1200, 2133));
+        let rotated = logical_outputs(&attached).unwrap();
+        assert_eq!(rotated[0].native, (1440, 2560));
+        assert_eq!(rotated[0].scale, 1.2);
         assert!(logical_outputs(&[]).is_err());
     }
 
