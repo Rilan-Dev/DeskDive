@@ -603,12 +603,6 @@ pub trait Overlay: Send + Sync {
         None
     }
 
-    /// Native surfaces can also identify input queued before the card closed.
-    fn review_visible_at(&self, review: &ReviewPrompt, _at: Instant) -> bool {
-        matches!(self.active_trusted(), Some(TrustedPresentation::DesktopReview { prompt, .. })
-            if prompt.review_id == review.review_id && prompt.presentation_id == review.presentation_id)
-    }
-
     /// Queued surfaces carry the ticket to the thread that performs the draw.
     fn present_reserved(
         &self,
@@ -967,6 +961,8 @@ impl TrustedPresentation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReviewActivation {
+    /// Verified physical button-up, when the platform confirms on release.
+    pub released_at: Option<Instant>,
     pub review_id: u64,
     pub presentation_id: u64,
     pub verified_origin: bool,
