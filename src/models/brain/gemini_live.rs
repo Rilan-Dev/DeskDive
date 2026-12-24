@@ -1,6 +1,5 @@
 //! Gemini Live setup, media and function response framing.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -12,11 +11,11 @@ pub(in crate::models) use crate::models::exchange::interactive::Live;
 use crate::{
     config::EpochSnapshot,
     models::{
-        Pcm,
+        ContinuationTrigger, ImagePrerequisite, InteractiveCapabilities, Pcm, UsageScope,
         exchange::{
             interactive::{
                 AudioPolicy, Completion, Event, Frames, InteractiveWire, Outbound, ToolCall,
-                instruction_parts,
+                instruction_parts, negotiate,
             },
             usage::gemini_usage,
         },
@@ -51,6 +50,49 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
 struct GeminiLive {
     model: String,
     stable_prefix: bool,
+    media_resolution: Option<&'static str>,
+}
+
+/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
+fn media_resolution(detail: &str) -> Option<&'static str> {
+    match detail {
+        "low" => Some("MEDIA_RESOLUTION_LOW"),
+        "high" => Some("MEDIA_RESOLUTION_HIGH"),
+        _ => None,
+    }
+}
+
+impl GeminiLive {
+    fn request(
+        &self,
+        prefix: &EpochSnapshot,
+        tools: Option<Vec<Value>>,
+        base: Option<&str>,
+    ) -> Value {
+        let mut setup = json!({
+            "model":self.model, "generationConfig":self.generation_config(),
+            "inputAudioTranscription":{}, "outputAudioTranscription":{}
+        });
+        let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
+            .into_iter()
+            .map(|text| json!({"text":text}))
+            .collect();
+        if !parts.is_empty() {
+            setup["systemInstruction"] = json!({"parts":parts});
+        }
+        if let Some(tools) = tools.filter(|list| !list.is_empty()) {
+            setup["tools"] = json!([{"functionDeclarations":gemini_declarations(tools)}]);
+        }
+        setup
+    }
+
+    fn generation_config(&self) -> Value {
+        let mut config = json!({"responseModalities":["AUDIO"]});
+        if let Some(resolution) = self.media_resolution {
+            config["mediaResolution"] = json!(resolution);
+        }
+        config
+    }
 }
 
 impl Live {
@@ -58,13 +100,19 @@ impl Live {
         profile: &ProfileConfig,
         key: Option<&str>,
     ) -> Result<Self, ModelError> {
-        Self::with_motor(profile, key, MotorMode::Unspecified)
+        Self::with_motor(
+            profile,
+            key,
+            MotorMode::Unspecified,
+            media::Vision::default(),
+        )
     }
 
     pub(in crate::models) fn with_motor(
         profile: &ProfileConfig,
         key: Option<&str>,
         motor: MotorMode,
+        vision: media::Vision,
     ) -> Result<Self, ModelError> {
         let (url, model) = route(profile)?;
         let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
@@ -74,14 +122,9 @@ impl Live {
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
+            media_resolution: media_resolution(&vision.image_detail),
         };
-        Ok(Self::with_wire(
-            transport,
-            wire,
-            motor,
-            false,
-            profile.vision_max_edge,
-        ))
+        Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
 }
 
@@ -98,28 +141,29 @@ impl InteractiveWire for GeminiLive {
         socket: &'a mut Socket,
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
-    ) -> BoxFuture<'a, Result<(), ModelError>> {
+        base: Option<&'a str>,
+    ) -> crate::models::wire::Setup<'a> {
         Box::pin(async move {
-            let mut setup = json!({
-                "model":self.model, "generationConfig":{"responseModalities":["AUDIO"]},
-                "inputAudioTranscription":{}, "outputAudioTranscription":{}
-            });
-            if let Some(tools) = tools {
-                let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix)
-                    .into_iter()
-                    .map(|text| json!({"text":text}))
-                    .collect();
-                if !parts.is_empty() {
-                    setup["systemInstruction"] = json!({"parts":parts});
-                }
-                setup["tools"] = json!([{"functionDeclarations":gemini_declarations(tools)}]);
-            }
+            let brain = tools.is_some();
+            let setup = self.request(prefix, tools, base);
             send(socket, json!({"setup":setup})).await?;
             let ack = receive(socket).await?.ok_or_else(invalid_response)?;
             if !ack["setupComplete"].is_object() {
                 return Err(ModelError::Protocol("Expected Gemini setupComplete".into()));
             }
-            Ok(())
+            negotiate(
+                &ack["setupComplete"],
+                InteractiveCapabilities {
+                    audio_input: true,
+                    audio_output: true,
+                    vision: brain,
+                    tools: setup.get("tools").is_some(),
+                    image_prerequisite: brain.then_some(ImagePrerequisite::None),
+                    continuation: brain.then_some(ContinuationTrigger::ToolResponse),
+                    usage: UsageScope::Live,
+                    ..Default::default()
+                },
+            )
         })
     }
 
@@ -153,13 +197,14 @@ impl InteractiveWire for GeminiLive {
                 json!({"toolResponse":{"functionResponses":responses}})
             }
             Outbound::Respond => unreachable!("Gemini generates its own response"),
+            Outbound::Playback { .. } | Outbound::Truncate { .. } => return Frames::default(),
         }.into()
     }
 
     fn decode(
         &mut self,
         value: Value,
-        _: &dyn Fn(Option<&str>) -> bool,
+        stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
         let mut events = Vec::new();
         if value.get("goAway").is_some() {
@@ -168,7 +213,9 @@ impl InteractiveWire for GeminiLive {
         if let Some(usage) = value.get("usageMetadata") {
             events.push(Event::Usage(gemini_usage(usage)));
         }
-        if let Some(call) = value.get("toolCall") {
+        let content = &value["serverContent"];
+        let eligible = content["interrupted"] != true && !stale(None);
+        if eligible && let Some(call) = value.get("toolCall") {
             let calls = call["functionCalls"]
                 .as_array()
                 .filter(|calls| !calls.is_empty())
@@ -181,30 +228,35 @@ impl InteractiveWire for GeminiLive {
                     .map(|call| ToolCall {
                         id: call["id"].as_str().unwrap_or_default().into(),
                         name: call["name"].as_str().unwrap_or_default().into(),
-                        args: Ok(call
-                            .get("args")
-                            .filter(|v| !v.is_null())
-                            .cloned()
-                            .unwrap_or_else(|| json!({}))),
+                        args: Ok(if call["name"] == "save_screenshot" {
+                            call["args"].clone()
+                        } else {
+                            call.get("args")
+                                .filter(|v| !v.is_null())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                        }),
                     })
                     .collect(),
             ));
         }
-        let content = &value["serverContent"];
         if content["interrupted"] == true {
             events.push(Event::Interrupted);
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             events.push(Event::Transcript(text.into()));
         }
-        if content["interrupted"] != true {
+        if eligible {
             for part in content["modelTurn"]["parts"]
                 .as_array()
                 .into_iter()
                 .flatten()
             {
                 if let Some(data) = part.get("inlineData") {
-                    events.push(Event::Audio(decode_audio(data)?));
+                    events.push(Event::Audio {
+                        pcm: decode_audio(data)?,
+                        item: None,
+                    });
                 }
                 if let Some(text) = part["text"].as_str() {
                     events.push(Event::Text(text.into()));
@@ -266,10 +318,39 @@ fn decode_audio(data: &Value) -> Result<Pcm, ModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{control::ExecutionMode, models::brain::history};
+    use crate::{
+        control::ExecutionMode,
+        models::brain::{base_instructions, history},
+    };
 
     fn pcm(mime: &str, bytes: &[u8]) -> Value {
         json!({ "mimeType": mime, "data": STANDARD.encode(bytes) })
+    }
+
+    #[test]
+    fn tool_free_brain_keeps_instructions_but_speech_never_receives_them() {
+        let wire = GeminiLive {
+            model: "models/live".into(),
+            stable_prefix: false,
+            media_resolution: None,
+        };
+        let prefix = EpochSnapshot {
+            execution_mode: ExecutionMode::Guide,
+            anchors: Default::default(),
+            summary: "previous turn".into(),
+            memory: None,
+        };
+        let base = base_instructions(MotorMode::Direct, prefix.execution_mode, false);
+        let brain = wire.request(&prefix, Some(Vec::new()), Some(&base));
+        let speech = wire.request(&prefix, None, None);
+        assert!(
+            brain["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("previous turn")
+        );
+        assert!(speech.get("systemInstruction").is_none());
+        assert!(brain.get("tools").is_none() && speech.get("tools").is_none());
     }
 
     #[test]
@@ -332,7 +413,8 @@ mod tests {
                 ExecutionMode::DryRun,
                 ExecutionMode::Guide,
             ] {
-                let decls = gemini_declarations(history::declarations_for_mode(motor, mode, true));
+                let decls =
+                    gemini_declarations(history::declarations_for_mode(motor, mode, true, true));
                 assert!(!decls.is_empty());
                 for decl in &decls {
                     assert!(
@@ -375,6 +457,7 @@ mod tests {
         let mut wire = GeminiLive {
             model: "models/gemini-4-live".into(),
             stable_prefix: false,
+            media_resolution: None,
         };
         let events = wire
             .decode(
@@ -397,6 +480,70 @@ mod tests {
                 assert_eq!(calls[0].args.as_ref().unwrap(), &json!({}));
             }
             _ => panic!("expected tool call event"),
+        }
+    }
+
+    #[test]
+    fn setup_sends_instructions_by_session_kind_and_mode() {
+        let wire = GeminiLive {
+            model: "models/gemini-4-live".into(),
+            stable_prefix: true,
+            media_resolution: None,
+        };
+        let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
+        let instructions = |setup: &Value| {
+            setup["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        for motor in [MotorMode::Direct, MotorMode::Grounded] {
+            for mode in [
+                ExecutionMode::Standard,
+                ExecutionMode::StepConfirm,
+                ExecutionMode::DryRun,
+                ExecutionMode::Guide,
+            ] {
+                let base = base_instructions(motor, mode, true);
+                let setup = wire.request(&prefix, Some(vec![json!({"name":"click"})]), Some(&base));
+                let text = instructions(&setup).unwrap();
+                assert!(text.starts_with(&base), "{motor:?} {mode:?}");
+                assert!(text.contains("Reference data only"), "{motor:?} {mode:?}");
+                assert!(setup["tools"].is_array());
+            }
+        }
+        // A conversational Brain without tools still gets instructions.
+        let base = base_instructions(MotorMode::Direct, ExecutionMode::Standard, false);
+        let setup = wire.request(&prefix, Some(Vec::new()), Some(&base));
+        assert!(instructions(&setup).unwrap().starts_with(&base));
+        assert!(setup.get("tools").is_none());
+        // A transcription-only session gets no instructions and no memory.
+        let setup = wire.request(&prefix, None, None);
+        assert!(setup.get("systemInstruction").is_none());
+        assert!(setup.get("tools").is_none());
+        assert!(!setup.to_string().contains("remember this"));
+    }
+
+    #[test]
+    fn vision_detail_sets_media_resolution_only_when_low_or_high() {
+        let wire = |detail: &str| GeminiLive {
+            model: "models/gemini-4-live".into(),
+            stable_prefix: false,
+            media_resolution: media_resolution(detail),
+        };
+        assert_eq!(
+            wire("high").generation_config(),
+            json!({"responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH"})
+        );
+        assert_eq!(
+            wire("low").generation_config()["mediaResolution"],
+            "MEDIA_RESOLUTION_LOW"
+        );
+        for detail in ["auto", "original"] {
+            assert_eq!(
+                wire(detail).generation_config(),
+                json!({"responseModalities":["AUDIO"]}),
+                "{detail}"
+            );
         }
     }
 }

@@ -138,6 +138,10 @@ impl BlockRun {
         )
     }
 
+    pub fn index(&self) -> u8 {
+        (self.total - self.remaining.len() - 1) as u8
+    }
+
     pub fn observation_id(&self) -> Option<u64> {
         self.observation_id
     }
@@ -225,7 +229,9 @@ impl BlockRun {
                 return ControlFlow::Break(self.abort(state, reason));
             }
             Err(error) => return ControlFlow::Break(self.abort(state, error.to_string())),
-            Ok(ResultMsg::Block(_)) => unreachable!("elementary step cannot return a block"),
+            Ok(ResultMsg::Block(_) | ResultMsg::StillExported { .. }) => {
+                unreachable!("invalid elementary result")
+            }
         }
         if state == SessionState::Paused {
             return ControlFlow::Break(self.abort(state, super::gate::INEFFECTIVE_REASON.into()));

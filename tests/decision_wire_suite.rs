@@ -1,5 +1,7 @@
 #[path = "models_motor_fixtures.rs"]
 pub mod fixture;
+#[path = "control_support.rs"]
+pub mod support;
 
 use std::{sync::Arc, time::Duration};
 
@@ -207,6 +209,110 @@ async fn systemone_uses_ordered_images_and_typed_questions_without_guessing_cand
     let score = &requests[5].body["questions"]["candidate"];
     assert_eq!(score["type"], "score");
     assert_eq!(score["criteria"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
+    use deskdive::{
+        control::{ControlError, ResultMsg, start_control},
+        desktop::{NormPoint, Primitive, Rect},
+        models::motor,
+    };
+
+    let left = json!({"label":"Save","point":[100,300],"bounds":[0,100,200,500]});
+    let right = json!({"label":"Save","point":[900,700],"bounds":[800,500,1000,900]});
+    let (url, groundings) = fixture::http(vec![
+        json!({"space":"norm1000","candidates":[left,right]}),
+        json!({"space":"norm1000","candidates":[right,left]}),
+        json!({"space":"norm1000","candidates":[left,right]}),
+        json!({"space":"norm1000","candidates":[right,left]}),
+    ])
+    .await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
+    let choice = |id: &str, confidence: f64| json!({"answers":{"candidate":{"type":"choice","choice":id,"confidence":confidence}}});
+    let (url, requests) = fixture::http(vec![
+        allow.clone(),
+        choice("candidate_1", 1.),
+        allow.clone(),
+        choice("candidate_0", 1.),
+        allow.clone(),
+        choice("candidate_1", 0.5),
+        allow,
+        choice("candidate_2", 1.),
+    ])
+    .await;
+    let mut models = routes(
+        &url,
+        "kind='seppia'\nprotocol='systemone'\nmodel='local'",
+        "",
+        None,
+    )
+    .unwrap();
+    let io = Arc::new(support::Harness::default());
+    io.observations
+        .lock()
+        .unwrap()
+        .extend((1..=4).map(observation));
+    models.motor = motor;
+    models.verify = io.clone();
+    let owner = start_control(support::config(), io.clone(), io.clone(), None, models)
+        .await
+        .unwrap();
+    let query = r#"{"query":"right Save","roi":{"x":-150,"y":75,"width":101,"height":51}}"#;
+    let submit = async || {
+        let envelope = support::envelope(&owner.status().await.unwrap());
+        owner.submit(envelope, support::query_click(query)).await
+    };
+    for _ in 0..2 {
+        assert!(matches!(submit().await.unwrap(), ResultMsg::Verified(_)));
+    }
+    for _ in 0..2 {
+        assert!(
+            matches!(submit().await, Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Ambiguous motor target")
+        );
+    }
+    let click = Primitive::Click {
+        point: NormPoint { x: 0.7, y: 0.6 },
+        button: MouseButton::Left,
+        count: 1,
+    };
+    assert_eq!(
+        *io.applied.lock().unwrap(),
+        [(1, click.clone()), (2, click)]
+    );
+    let bounds = Rect {
+        x: -70,
+        y: 100,
+        width: 21,
+        height: 21,
+    };
+    assert_eq!(
+        io.checks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|check| check.target_roi)
+            .collect::<Vec<_>>(),
+        [Some(bounds); 2]
+    );
+    assert_eq!(groundings.await.unwrap().len(), 4);
+    let requests = requests.await.unwrap();
+    let left = ("0.3, 0.4", "x=25, y=15, w=11, h=11");
+    let right = ("0.7, 0.6", "x=65, y=25, w=11, h=11");
+    for (i, positions) in [(1, [left, right]), (3, [right, left])] {
+        let body = &requests[i].body;
+        let criteria = &body["questions"]["candidate"]["criteria"];
+        for (index, (position, bounds)) in positions.into_iter().enumerate() {
+            let id = format!("candidate_{index}");
+            let name = &criteria[&id];
+            assert_eq!(name, &body["state"]["candidates"][index]);
+            let description = name.as_str().unwrap();
+            for field in [id.as_str(), "Save", position, bounds] {
+                assert!(description.contains(field), "{description}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -848,4 +954,214 @@ async fn stalled_secondary_check_returns_review_and_stalled_condition_is_uncerta
         verdict,
         Ok(deskdive::models::ConditionVerdict::Uncertain { .. })
     ));
+}
+
+#[tokio::test]
+async fn m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank() {
+    use deskdive::{
+        control::{ControlError, ResultMsg, start_control},
+        desktop::NormPoint,
+        models::GroundingCandidate,
+    };
+    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
+    let (url, requests) = fixture::http(vec![
+        allow.clone(),
+        json!({"answers":{"candidate":{"type":"score","score":0.23}}}),
+        allow,
+    ])
+    .await;
+    let mut models = routes(
+        &url,
+        "kind='seppia'\nprotocol='systemone'\nmodel='local'",
+        "",
+        None,
+    )
+    .unwrap();
+    let io = Arc::new(support::Harness::default());
+    models.motor = io.clone();
+    models.verify = io.clone();
+    let c = start_control(support::config(), io.clone(), io.clone(), None, models)
+        .await
+        .unwrap();
+    let submit = async || {
+        c.submit(
+            support::envelope(&c.status().await.unwrap()),
+            support::query_click("right Save"),
+        )
+        .await
+    };
+    let point = NormPoint { x: 0.4, y: 0.8 };
+    *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Candidates {
+        observation_id: 1,
+        candidates: vec![GroundingCandidate {
+            label: "Save".into(),
+            point,
+            bounds: None,
+        }],
+    }]);
+    assert!(
+        matches!(submit().await,Err(ControlError::Model(ModelError::Protocol(msg))) if msg=="Ambiguous motor target")
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Target {
+        observation_id: 1,
+        point,
+        bounds: None,
+    }]);
+    assert!(matches!(submit().await.unwrap(), ResultMsg::Verified(_)));
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    let requests = requests.await.unwrap();
+    assert_eq!(requests[1].body["questions"]["candidate"]["type"], "score");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.body["questions"].get("candidate").is_some())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_option() {
+    use deskdive::{
+        control::{ControlError, ResultMsg, start_control},
+        desktop::{NormPoint, Primitive},
+        models::GroundingCandidate,
+    };
+    for (answer, selected) in [
+        (
+            json!({"type":"choice","choice":"candidate_1","confidence":1}),
+            false,
+        ),
+        (json!({"type":"score","score":1.1}), false),
+        (json!({"type":"score","score":1.0}), true),
+    ] {
+        let (url, requests) = fixture::http(vec![
+            json!({"answers":{"review":{"type":"noul","noul":0.0}}}),
+            json!({"answers":{"candidate":answer}}),
+        ])
+        .await;
+        let mut models = routes(
+            &url,
+            "kind='seppia'\nprotocol='systemone'\nmodel='local'",
+            "",
+            None,
+        )
+        .unwrap();
+        let io = Arc::new(support::Harness::default());
+        models.motor = io.clone();
+        models.verify = io.clone();
+        let c = start_control(support::config(), io.clone(), io.clone(), None, models)
+            .await
+            .unwrap();
+        let point = NormPoint { x: 0.4, y: 0.8 };
+        *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Candidates {
+            observation_id: 1,
+            candidates: vec![GroundingCandidate {
+                label: "Save".into(),
+                point,
+                bounds: None,
+            }],
+        }]);
+        let result = c
+            .submit(
+                support::envelope(&c.status().await.unwrap()),
+                support::query_click("right Save"),
+            )
+            .await;
+        if selected {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_eq!(
+                *io.applied.lock().unwrap(),
+                [(
+                    1,
+                    Primitive::Click {
+                        point,
+                        button: MouseButton::Left,
+                        count: 1,
+                    }
+                )]
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Ambiguous motor target")
+            );
+            assert!(io.applied.lock().unwrap().is_empty());
+            assert!(io.checks.lock().unwrap().is_empty());
+        }
+        let requests = tokio::time::timeout(Duration::from_secs(2), requests)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.len(), 2);
+        let body = &requests[1].body;
+        assert_eq!(body["questions"]["candidate"]["type"], "score");
+        assert_eq!(body["state"]["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(body["images"].as_array().unwrap().len(), 1);
+        c.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn singleton_candidate_score_timeout_never_dispatches() {
+    use deskdive::{
+        control::{ControlError, start_control},
+        desktop::NormPoint,
+        models::GroundingCandidate,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut models = routes(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "kind='seppia'\nprotocol='systemone'\nmodel='local'\ntimeout_secs=1",
+        "",
+        None,
+    )
+    .unwrap();
+    let io = Arc::new(support::Harness::default());
+    models.motor = io.clone();
+    models.verify = io.clone();
+    let c = start_control(support::config(), io.clone(), io.clone(), None, models)
+        .await
+        .unwrap();
+    *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Candidates {
+        observation_id: 1,
+        candidates: vec![GroundingCandidate {
+            label: "Save".into(),
+            point: NormPoint { x: 0.4, y: 0.8 },
+            bounds: None,
+        }],
+    }]);
+    let server = tokio::spawn(async move {
+        let (mut review, _) = listener.accept().await.unwrap();
+        let request = fixture::request(&mut review).await;
+        assert_eq!(request.body["questions"]["review"]["type"], "noul");
+        let body = json!({"answers":{"review":{"type":"noul","noul":0.0}}}).to_string();
+        review.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        drop(review);
+        let (mut stalled, _) = listener.accept().await.unwrap();
+        let request = fixture::request(&mut stalled).await;
+        assert_eq!(request.body["questions"]["candidate"]["type"], "score");
+        stalled
+    });
+    let envelope = support::envelope(&c.status().await.unwrap());
+    let (result, stalled) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            c.submit(envelope, support::query_click("right Save")),
+            server
+        )
+    })
+    .await
+    .unwrap();
+    // The accepted socket remains open through the provider deadline.
+    let _stalled = stalled.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(ControlError::Model(ModelError::DeadlineExceeded))
+        ),
+        "{result:?}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(io.checks.lock().unwrap().is_empty());
+    c.stop().await.unwrap();
 }

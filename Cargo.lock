@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "bitflags",
@@ -626,6 +626,7 @@ dependencies = [
  "csv",
  "foreign-types",
  "futures",
+ "hyper-util",
  "image",
  "libc",
  "ratatui",
@@ -654,10 +655,12 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
+ "windows",
  "windows-sys 0.101.0",
  "x11rb",
  "xxhash-rust",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

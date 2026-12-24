@@ -127,6 +127,7 @@ pub async fn run_local_self_check(
     hud: HudOptions,
 ) -> Result<HudSelfCheck, Box<dyn std::error::Error + Send + Sync>> {
     let desktop = platform_desktop()?;
+    desktop.configure_exclusions(&config.privacy.excluded_apps)?;
     let catalog = I18nCatalog::new(hud.locale);
     let overlay = platform_overlay_with_options(hud)?;
     // The platform factory also serves capture-only sessions with a no-op overlay.
@@ -156,6 +157,34 @@ use tokio::time::timeout;
 use url::Url;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Advertised device types only. A successful read grants no input permissions.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub async fn remote_desktop_device_types() -> Option<u32> {
+    timeout(PROBE_TIMEOUT, async {
+        let bus = zbus::Connection::session().await.ok()?;
+        let reply = bus
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(
+                    "org.freedesktop.portal.RemoteDesktop",
+                    "AvailableDeviceTypes",
+                ),
+            )
+            .await
+            .ok()?;
+        match reply.body().deserialize().ok()? {
+            zbus::Variant::U32(mask) => Some(mask),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProbeFailure {
@@ -266,8 +295,14 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
             .path_segments()
             .and_then(|segments| {
                 let mut segments: Vec<_> = segments.filter(|s| !s.is_empty()).collect();
-                segments.pop()?;
-                if segments.last().copied() == Some("chat") {
+                let last = segments.pop()?;
+                // A versioned base URL such as `/v1` lists models beneath itself.
+                if last
+                    .strip_prefix('v')
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    segments.push(last);
+                } else if segments.last().copied() == Some("chat") {
                     segments.pop();
                 }
                 segments.push("models");

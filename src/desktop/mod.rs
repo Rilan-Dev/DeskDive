@@ -13,10 +13,14 @@ mod driver;
 pub mod fake;
 pub mod focus;
 mod geometry;
+pub mod index;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod kwin;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+pub mod preflight;
+pub mod semantic;
+pub mod viewport;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 #[cfg(target_os = "windows")]
@@ -25,16 +29,25 @@ pub(crate) mod win32;
 pub mod win32_plan;
 #[cfg(target_os = "linux")]
 pub mod x11;
+#[cfg(target_os = "linux")]
+pub(crate) mod xdg;
 
 pub use driver::FRAME_HISTORY_BYTES;
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
 pub use focus::{FocusCandidate, FocusMatch};
 pub use geometry::{CoordinateMapper, LogicalPoint};
+pub use index::{ObservationIndex, ObservationRef, ObservationStamp};
 #[cfg(target_os = "macos")]
 pub use macos::MacDesktop;
+pub use preflight::{CheckResult, SurfaceEvidence, TargetBinding, WindowGeometry, WindowIdentity};
+pub use semantic::{EntryEvidence, EntryReason, EntrySource, EntryState, SemanticSnapshot};
+pub use viewport::{CoordinateSpace, ObservationViewport, ViewId, ViewRegion};
 #[cfg(target_os = "windows")]
 pub use win32::Win32Desktop;
+/// Per-driver ledger of exact press-time strokes, including modifier changes.
+/// Release and rollback run in reverse order and retain every failed up edge.
+pub use win32_plan::Keys as PressedKeys;
 #[cfg(target_os = "linux")]
 pub use x11::X11Desktop;
 
@@ -62,6 +75,12 @@ pub fn desktop_for(
 /// On Linux this follows [`crate::session::resolve`], the same decision `doctor`
 /// and the overlay use.
 pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
+    platform_desktop_with_settings(&Default::default())
+}
+
+pub fn platform_desktop_with_settings(
+    _settings: &crate::config::ControlSettings,
+) -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     #[cfg(target_os = "linux")]
     {
         use crate::session::{Outcome, resolve};
@@ -76,6 +95,10 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
                         );
                     }
                     None => {}
+                }
+                #[cfg(feature = "wayland")]
+                if control.backend == crate::session::Session::Wayland {
+                    return Ok(Arc::new(wayland::WaylandDesktop::with_settings(_settings)?));
                 }
                 desktop_for(control.backend)
             }
@@ -113,7 +136,134 @@ pub(crate) const BROWSER_SHORTCUTS: (&str, [&str; 2], [&str; 2]) = if cfg!(targe
     ("Ctrl", ["Alt", "Left"], ["Alt", "Right"])
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextEntryEvidence {
+    Clear,
+    UnknownFocus {
+        application: String,
+        window_id: String,
+    },
+    Protected,
+    Unavailable,
+}
+
+/// Proof for the entire native capture source, before cropping. Missing window
+/// identity or incomplete enumeration cannot establish coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppCoverage {
+    Covered,
+    Excluded,
+    #[default]
+    Uncertain,
+}
+
+impl From<AppCoverage> for CheckResult {
+    fn from(proof: AppCoverage) -> Self {
+        match proof {
+            AppCoverage::Covered => Self::Matched,
+            AppCoverage::Excluded => Self::Changed,
+            AppCoverage::Uncertain => Self::Unavailable,
+        }
+    }
+}
+
 pub trait DesktopBackend: Send + Sync {
+    fn source_revision(&self, _observation_id: u64) -> u64 {
+        0
+    }
+
+    fn binding(&self) -> crate::surface::SurfaceBinding {
+        crate::surface::SurfaceBinding {
+            reference: crate::surface::SurfaceBindingRef {
+                surface_id: 1,
+                binding_generation: 1,
+            },
+            kind: crate::surface::SurfaceKind::Native,
+        }
+    }
+
+    fn adapter_events(&self) -> BoxStream<'static, crate::surface::AdapterMessage> {
+        Box::pin(futures::stream::pending())
+    }
+    fn external_intervention(&self) -> bool {
+        false
+    }
+    fn layout_revision(&self, _id: u64) -> Option<u64> {
+        None
+    }
+
+    fn external(
+        &self,
+    ) -> Option<(
+        &crate::surface::external::ExternalSurface,
+        &dyn crate::surface::external::ExternalActuator,
+    )> {
+        None
+    }
+
+    fn supports_hold(&self) -> bool {
+        false
+    }
+
+    /// Press only. Owner independently schedules release and reconciles late completion.
+    fn press_group(
+        &self,
+        _inputs: crate::control::HeldGroup,
+        _target: TargetBinding,
+        _token: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async { Err(DesktopError::Unavailable("Hold unavailable".into())) })
+    }
+
+    fn held_inputs(&self) -> Option<crate::control::HeldInputs> {
+        None
+    }
+
+    /// Bind the disclosure policy before the first capture, including passive reads.
+    fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
+        if apps.is_empty() {
+            Ok(())
+        } else {
+            Err(DesktopError::Unavailable(
+                "App exclusion coverage unavailable".into(),
+            ))
+        }
+    }
+
+    /// Check the full native source before any ROI, scaling or publication.
+    fn app_coverage(&self, _source: Rect, excluded_apps: &[String]) -> AppCoverage {
+        if excluded_apps.is_empty() {
+            AppCoverage::Covered
+        } else {
+            AppCoverage::Uncertain
+        }
+    }
+
+    fn check_app_exclusion(&self, source: Rect, excluded_apps: &[String]) -> CheckResult {
+        self.app_coverage(source, excluded_apps).into()
+    }
+
+    fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
+        frame.active_window.as_ref().map(WindowIdentity::from)
+    }
+
+    fn hit_window(
+        &self,
+        _anchor: (i32, i32),
+        _foreground: &WindowIdentity,
+    ) -> Option<WindowIdentity> {
+        None
+    }
+
+    /// Metadata from this observation only. Never use it to map capture pixels.
+    fn window_geometry(&self, _observation_id: u64) -> Option<WindowGeometry> {
+        None
+    }
+
+    fn preflight<'a>(&'a self, _target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(std::future::ready(CheckResult::Unavailable))
+    }
+
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
     /// Capture a HUD-excluded frame without mutating the 16-slot observation pool
@@ -134,6 +284,8 @@ pub trait DesktopBackend: Send + Sync {
         cancellation_token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>>;
 
+    /// Capture-only wrappers may delegate to apply. A Wayland Stage 3 backend
+    /// must override this method to preserve Calm dwell and cursor checks.
     fn apply_paced(
         &self,
         observation_id: u64,
@@ -146,6 +298,13 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
+    /// Presentation hit by this wheel sample, as attested at receipt.
+    fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+        None
+    }
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(async { Ok(TextEntryEvidence::Unavailable) })
+    }
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>>;
     fn capabilities(&self) -> Capabilities;
     /// Native shortcut for pasting the current clipboard contents.
@@ -166,6 +325,20 @@ pub trait DesktopBackend: Send + Sync {
     fn focus_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         Box::pin(async { Ok(false) })
     }
+    /// The caller validates HTTP(S). Keep the full URL intact and recheck
+    /// cancellation on the STA worker immediately before ShellExecuteExW.
+    /// Cancellation across the OS call must return Uncertain.
+    fn open_url<'a>(
+        &'a self,
+        _url: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Native URL dispatch unavailable".into(),
+            ))
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +349,7 @@ pub struct CaptureRequest {
     pub max_size: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Observation {
     pub observation_id: u64,
     pub captured_at: Instant,
@@ -186,6 +359,14 @@ pub struct Observation {
     pub active_window: Option<WindowInfo>,
     /// None when the pointer is outside the captured region.
     pub pointer: Option<PointerState>,
+}
+
+impl std::fmt::Debug for Observation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Observation")
+            .field("monitors", &self.monitors.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Capture identity and source geometry survive eviction of the raster.
@@ -230,7 +411,7 @@ pub struct MonitorInfo {
     pub work_area: Option<Rect>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: String,
     pub title: String,
@@ -239,6 +420,14 @@ pub struct WindowInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editable: Option<bool>,
     pub bounds: Option<Rect>,
+}
+
+impl std::fmt::Debug for WindowInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowInfo")
+            .field("editable", &self.editable)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Virtual desktop pixels. Monitors may extend left of or above the origin.
@@ -310,9 +499,46 @@ pub enum Primitive {
 pub enum InputSource {
     Physical,
     Synthetic,
+    ExternalInjected,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl InputSource {
+    pub fn may_interrupt(self, interrupt_on_external_input: bool) -> bool {
+        match self {
+            Self::Physical => true,
+            Self::Synthetic => false,
+            Self::ExternalInjected => interrupt_on_external_input,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F8Edge {
+    Down,
+    Up,
+}
+
+/// One latch per native event stream. Feed only samples identified as F8 by
+/// that backend, including its native repeat flag. Injection cannot end a hold.
+#[derive(Default)]
+pub struct PhysicalF8 {
+    down: bool,
+}
+
+impl PhysicalF8 {
+    pub fn edge(&mut self, source: InputSource, pressed: bool, repeat: bool) -> Option<InputKind> {
+        if source != InputSource::Physical || repeat || self.down == pressed {
+            return None;
+        }
+        self.down = pressed;
+        Some(InputKind::Key {
+            key: "F8".into(),
+            pressed,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct InputEvent {
     pub source: InputSource,
     /// Local receipt time, used for takeover and never projected from a device clock.
@@ -322,7 +548,35 @@ pub struct InputEvent {
     pub kind: InputKind,
 }
 
+impl std::fmt::Debug for InputEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputEvent")
+            .field("source", &self.source)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 impl InputEvent {
+    pub(crate) fn is_interrupting_escape(&self, interrupt_on_external_input: bool) -> bool {
+        self.source.may_interrupt(interrupt_on_external_input)
+            && matches!(&self.kind, InputKind::Key { key, pressed: true }
+                if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
+    }
+
+    pub fn f8_edge(&self, conversational_pointing: bool) -> Option<F8Edge> {
+        match &self.kind {
+            InputKind::Key { key, pressed }
+                if conversational_pointing
+                    && self.source == InputSource::Physical
+                    && key.eq_ignore_ascii_case("F8") =>
+            {
+                Some(if *pressed { F8Edge::Down } else { F8Edge::Up })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn interval_since(&self, earlier: &Self) -> Option<std::time::Duration> {
         match (self.server_time_ms, earlier.server_time_ms) {
             (Some(now), Some(then)) => Some(std::time::Duration::from_millis(
@@ -333,7 +587,7 @@ impl InputEvent {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum InputKind {
     /// Relative displacement in physical pixels.
     Motion {
@@ -355,8 +609,20 @@ pub enum InputKind {
     },
 }
 
+impl std::fmt::Debug for InputKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Motion { .. } => "InputKind::Motion",
+            Self::Button { .. } => "InputKind::Button",
+            Self::Scroll { .. } => "InputKind::Scroll",
+            Self::Key { .. } => "InputKind::Key",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterventionSource {
+    Evdev,
     XInput2,
     Win32LowLevelHook,
     QuartzEventTap,
@@ -382,6 +648,55 @@ pub struct Capabilities {
     pub intervention: Option<InterventionCapability>,
 }
 
+/// Evidence for the selected native compositor only. XWayland capabilities
+/// and a configured opt-in cannot supply a missing proof.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaylandEvidence {
+    pub clean_exclusion: bool,
+    pub live_takeover: Option<InterventionCapability>,
+    pub compositor_authorized: bool,
+    pub pointer_verified: bool,
+    pub release_verified: bool,
+    pub hold_verified: bool,
+    pub trusted_presentation: bool,
+    pub physical_approval: bool,
+    pub focus_and_hit_ownership: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+impl WaylandEvidence {
+    pub fn capabilities(self, wayland_input: bool) -> Capabilities {
+        let intervention = self
+            .live_takeover
+            .filter(|proof| proof.source == InterventionSource::Evdev);
+        Capabilities {
+            capture: true,
+            capture_exclusion: self.clean_exclusion,
+            physical_input_monitoring: intervention.is_some(),
+            intervention,
+            input_injection: wayland_input
+                && intervention.is_some()
+                && self.compositor_authorized
+                && self.pointer_verified
+                && self.release_verified,
+            keyboard_confirmation: false,
+        }
+    }
+
+    pub fn supports_hold(self, wayland_input: bool) -> bool {
+        self.capabilities(wayland_input).input_injection && self.hold_verified
+    }
+
+    pub fn supports_confirmation(self, wayland_input: bool) -> bool {
+        self.capabilities(wayland_input).input_injection
+            && self.clean_exclusion
+            && self.trusted_presentation
+            && self.physical_approval
+            && self.focus_and_hit_ownership
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub observation_id: u64,
@@ -397,6 +712,8 @@ pub enum DesktopError {
     StaleObservation(u64),
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+    #[error("{0:?}")]
+    Preflight(crate::control::RefusalCode),
     #[error("Desktop operation cancelled")]
     Cancelled,
     #[error("Desktop operation failed: {0}")]

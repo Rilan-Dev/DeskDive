@@ -1,10 +1,15 @@
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::{
+    fmt::Display,
+    io::{self, BufRead, IsTerminal, Write},
+};
 
 use deskdive::{
-    control::{CommandOutcome, ControlError, ControlHandle, SessionEvent, SessionState},
-    daemon::IpcRequest,
+    control::{
+        CommandOutcome, ControlError, ControlHandle, FailureDetail, SessionEvent, SessionState,
+    },
     host::{Host, IpcHost},
-    ui_copy::*,
+    i18n::{I18nCatalog, Locale, MsgKey::*},
+    ui_copy::HINT_DOUBLE_ESC,
 };
 use tokio::sync::mpsc;
 
@@ -27,31 +32,60 @@ fn console() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     Ok(rx)
 }
 
-fn show(state: SessionState) {
-    let text = match state {
-        SessionState::Ready => STATUS_READY,
-        SessionState::Listening => STATUS_LISTENING,
-        SessionState::Running => STATUS_RUNNING,
-        SessionState::Paused => STATUS_PAUSED,
-        SessionState::Editing => STATUS_EDITING,
-        SessionState::Reviewing => STATUS_REVIEWING,
-        SessionState::Terminated => STATUS_TERMINATED,
-    };
-    eprintln!("{text}");
+/// Status lines are advisory. A closed stderr must not end the session, and
+/// `eprintln!` panics when the write fails.
+fn status_line(line: impl Display) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
-pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), Error> {
+fn show(
+    state: SessionState,
+    cause: Option<deskdive::control::PauseCause>,
+    error_pause: bool,
+    locale: Locale,
+) {
+    let key = match state {
+        SessionState::Ready => StatusReady,
+        SessionState::Listening => StatusListening,
+        SessionState::Running => StatusRunning,
+        SessionState::Paused => cause.map_or(
+            if error_pause {
+                StatusPausedError
+            } else {
+                StatusPausedShort
+            },
+            |cause| cause.message_key(),
+        ),
+        SessionState::Editing => StatusEditing,
+        SessionState::Reviewing => StatusReviewing,
+        SessionState::Terminated => StatusStopped,
+    };
+    status_line(I18nCatalog::new(locale).text(key));
+}
+
+pub async fn run(
+    control: &ControlHandle,
+    prompt: Option<String>,
+    locale: Locale,
+) -> Result<(), Error> {
     let mut events = control.events().await?;
     let interactive = io::stdin().is_terminal();
     let mut lines = console()?;
-    let state = control.status().await?.state;
+    let initial = control.status().await?;
     let mut eof = false;
     let mut writing = false;
     let mut failed = false;
     let mut pending = false;
-    eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
-    show(state);
-    if state == SessionState::Terminated {
+    status_line(format_args!(
+        "Type a command, /resume or quit. {HINT_DOUBLE_ESC}."
+    ));
+    show(
+        initial.state,
+        initial.pause_cause,
+        initial.error_pause,
+        locale,
+    );
+    if initial.state == SessionState::Terminated {
         return Ok(());
     }
     if let Some(text) = prompt {
@@ -72,7 +106,14 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                         println!();
                         writing = false;
                     }
-                    show(state);
+                    if state == SessionState::Paused {
+                        let status = control.status().await?;
+                        if status.state == state {
+                            show(state, status.pause_cause, status.error_pause, locale);
+                        }
+                    } else {
+                        show(state, None, false, locale);
+                    }
                     if state == SessionState::Terminated {
                         break;
                     }
@@ -86,9 +127,15 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                     stdout.flush()?;
                     writing = true;
                 }
-                SessionEvent::Error(reason) if !interactive => return Err(reason.into()),
+                SessionEvent::Error(reason) if !interactive => {
+                    if let Ok(status) = control.status().await
+                        && status.state == SessionState::Paused {
+                        show(status.state, status.pause_cause, status.error_pause, locale);
+                    }
+                    return Err(reason.into());
+                }
                 SessionEvent::Error(reason) => {
-                    eprintln!("{reason}");
+                    status_line(reason);
                     failed = true;
                 }
             },
@@ -121,7 +168,7 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                 match result {
                     Ok(()) => {
                         if reconnect {
-                            eprintln!("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
+                            status_line("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
                         } else {
                             if !resume {
                                 pending = matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
@@ -131,11 +178,15 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                     }
                     Err(ControlError::Blocked(_)) if interactive => {
                         failed = true;
-                        eprintln!("Use /reconnect if the monitor disconnected, /resume after a pause, or finish the current review.");
+                        status_line("Use /reconnect if the monitor disconnected, /resume after a pause, or finish the current review.");
+                    }
+                    Err(ControlError::Model(deskdive::models::ModelError::Unavailable(reason))) if interactive => {
+                        failed = true;
+                        status_line(reason);
                     }
                     Err(ControlError::Desktop(e)) if interactive => {
                         failed = true;
-                        eprintln!("{e}. Use /reconnect after restoring physical input.");
+                        status_line(format_args!("{e}. Use /reconnect after restoring physical input."));
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -151,12 +202,37 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     Ok(())
 }
 
+async fn show_attached(host: &IpcHost) -> Result<(), Error> {
+    let status = host.daemon_status().await?;
+    show(
+        status.session.state,
+        status.session.pause_cause,
+        status.session.error_pause,
+        status.settings.locale,
+    );
+    Ok(())
+}
+
+fn failure_message(detail: FailureDetail) -> String {
+    let mut message = format!("Command failed ({:?}, {:?})", detail.stage, detail.kind);
+    if let Some(code) = detail.http_status {
+        message.push_str(&format!(" HTTP {code}"));
+    }
+    if let Some(code) = detail.rpc_code {
+        message.push_str(&format!(" RPC {code}"));
+    }
+    if let Some(code) = detail.os_error {
+        message.push_str(&format!(" OS error {code}"));
+    }
+    message
+}
+
 /// IPC v2 returns a terminal acknowledgement per prompt. Closing the console
 /// detaches without stopping the resident session.
 pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Error> {
     let mut lines = console()?;
     let mut first = prompt;
-    show(host.status().await?.state);
+    show_attached(host).await?;
     loop {
         let line = match first.take() {
             Some(prompt) => prompt,
@@ -173,18 +249,37 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             "/pause" => host.pause().await?,
             "/resume" => host.resume().await?,
             "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
-            _ => match host.command(IpcRequest::Prompt { text: line }).await? {
-                Some(CommandOutcome::Failed) => return Err("Command failed".into()),
-                Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
-                    return Err("Command cancelled".into());
+            _ => {
+                let (outcome, failure) = host.prompt(line).await?;
+                // A later status failure must never overwrite a confirmed outcome.
+                let status = show_attached(host).await;
+                match outcome {
+                    Some(CommandOutcome::Failed) => {
+                        let Some(detail) = failure else {
+                            return Err("Command failed".into());
+                        };
+                        return Err(failure_message(detail).into());
+                    }
+                    Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
+                        return Err("Command cancelled".into());
+                    }
+                    Some(CommandOutcome::Planned) => status_line("Planned"),
+                    Some(CommandOutcome::AppliedUnverified) => {
+                        if let Some(detail) = failure {
+                            return Err(format!(
+                                "Applied without verification. {}",
+                                failure_message(detail)
+                            )
+                            .into());
+                        }
+                        status_line("Applied without verification")
+                    }
+                    Some(CommandOutcome::Completed) | None => {}
                 }
-                Some(CommandOutcome::Planned) => eprintln!("Planned"),
-                Some(CommandOutcome::AppliedUnverified) => {
-                    eprintln!("Applied without verification")
-                }
-                Some(CommandOutcome::Completed) | None => {}
-            },
+                status?;
+                continue;
+            }
         }
-        show(host.status().await?.state);
+        show_attached(host).await?;
     }
 }

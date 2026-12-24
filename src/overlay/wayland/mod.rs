@@ -124,7 +124,11 @@ impl Windows {
             .chain(&mut self.panel)
         {
             if self.visible {
-                mapped &= plane.prepare(&self.shell, self.usable.as_ref().map(|(_, r)| *r));
+                mapped &= plane.prepare(
+                    &self.shell,
+                    self.usable.as_ref().map(|(_, r)| *r),
+                    &mut self.display.state.pointer,
+                );
             } else {
                 plane.hide();
             }
@@ -142,6 +146,30 @@ impl Windows {
         }
         self.display.conn.flush().map_err(backend)?;
         Ok(mapped)
+    }
+
+    fn sync_layers(&mut self, wait_for_pill: bool) -> ResultOf<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.present()?
+            || (wait_for_pill && !self.face.as_ref().is_some_and(Plane::frame_ready))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.display.state.closed {
+                return Err(OverlayError::Unavailable(
+                    "Wayland layer did not map".into(),
+                ));
+            }
+            self.display.read(-1, Some(remaining))?;
+            self.display
+                .queue
+                .dispatch_pending(&mut self.display.state)
+                .map_err(backend)?;
+        }
+        self.display.sync(TIMEOUT)?;
+        if wait_for_pill && (self.display.state.closed || self.display.state.outputs_changed) {
+            return Err(OverlayError::Unavailable("Wayland layer changed".into()));
+        }
+        Ok(())
     }
 
     fn stage_canvas(
@@ -344,23 +372,18 @@ impl Surfaces for Windows {
         true
     }
 
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        if !self.visible || self.face.is_none() {
+            return Err(OverlayError::sharing_unavailable());
+        }
+        // A same-size change can still be waiting for a free wl_shm slot.
+        // Wait for the frame callback on the committed Pill buffer too.
+        self.sync_layers(true)
+    }
+
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
         self.visible = visible;
-        let deadline = Instant::now() + TIMEOUT;
-        while !self.present()? {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || self.display.state.closed {
-                return Err(OverlayError::Unavailable(
-                    "Wayland layer did not map".into(),
-                ));
-            }
-            self.display.read(-1, Some(remaining))?;
-            self.display
-                .queue
-                .dispatch_pending(&mut self.display.state)
-                .map_err(backend)?;
-        }
-        self.display.sync(TIMEOUT)
+        self.sync_layers(false)
     }
 
     fn set_editing(&mut self, _editing: bool) -> Result<(), OverlayError> {
@@ -373,12 +396,29 @@ impl Surfaces for Windows {
             .queue
             .dispatch_pending(&mut self.display.state)
             .map_err(backend)?;
-        let pending = std::mem::take(&mut self.display.state.pointer.pending);
+        // Translate against the surfaces visible at dispatch. A replacement
+        // invalidates their hits, but an already pressed Stop must still stop.
+        let mut inputs = Vec::new();
+        for (id, pos, action) in std::mem::take(&mut self.display.state.pointer.pending) {
+            if let Some(input) = self
+                .face
+                .iter()
+                .chain(&self.panel)
+                .find_map(|plane| plane.input(&id, pos, action))
+            {
+                // wl_pointer loses the implicit grab on leave or seat removal.
+                if matches!(action, pointer::Action::Leave) {
+                    inputs.push(UiInput::CancelDrag);
+                }
+                inputs.push(input);
+            }
+        }
         if self.display.state.outputs_changed {
             let screens = self.display.screens(self.xdg.as_ref())?;
             if self.screens != screens {
                 self.change_outputs(screens);
-                return Ok(vec![UiInput::Redraw]);
+                inputs.insert(0, UiInput::Redraw);
+                return Ok(inputs);
             }
         }
         if self.display.state.closed {
@@ -386,22 +426,11 @@ impl Surfaces for Windows {
                 "Wayland compositor closed HUD".into(),
             ));
         }
-        // Resolve input using the viewport that was visible at dispatch,
-        // before committing any staged resize on a frame callback.
-        let mut inputs: Vec<_> = pending
-            .into_iter()
-            .filter_map(|(id, pos, action)| {
-                self.face
-                    .iter()
-                    .chain(&self.panel)
-                    .find_map(|plane| plane.input(&id, pos, action))
-            })
-            .collect();
         if self.visible {
             self.present()?;
         }
         if std::mem::take(&mut self.relayout) {
-            inputs.push(UiInput::Redraw);
+            inputs.insert(0, UiInput::Redraw);
         }
         Ok(inputs)
     }

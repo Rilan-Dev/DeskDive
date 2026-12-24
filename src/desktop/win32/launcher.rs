@@ -8,19 +8,20 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     ptr::{null, null_mut},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use tokio::{process::Command, sync::OnceCell};
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::{
-    DesktopError, backend,
-    win32_plan::{AppTarget, StartApp, app_target, executable, start_app, start_path},
+    DesktopError,
+    win32_plan::{
+        AppTarget, StartApp, app_target, executable, installed_browser, resolve_start_app,
+        shell_worker, start_path, web_url,
+    },
 };
+use crate::control::DispatchDisposition;
 
 pub(super) struct Launcher {
     search: Vec<PathBuf>,
@@ -31,6 +32,18 @@ pub(super) struct Launcher {
 enum Destination {
     File(PathBuf),
     Start(String),
+    Url(String),
+}
+
+pub(super) async fn dispatch_url(
+    url: &str,
+    cancel: CancellationToken,
+) -> Result<DispatchDisposition, DesktopError> {
+    let url = web_url(url)?;
+    shell_worker(cancel, move |ready| {
+        shell_execute(Destination::Url(url), ready)
+    })
+    .await
 }
 
 impl Launcher {
@@ -54,43 +67,58 @@ impl Launcher {
     pub(super) async fn launch(&self, target: &str) -> Result<(), DesktopError> {
         let missing =
             || DesktopError::Unavailable(format!("Cannot resolve application {target:?}"));
-        let destination = match app_target(target)? {
-            AppTarget::Executable(path) => {
-                if !Path::new(path).is_file() {
-                    return Err(missing());
+        let destination =
+            match app_target(target)? {
+                AppTarget::Executable(path) => {
+                    if !Path::new(path).is_file() {
+                        return Err(missing());
+                    }
+                    Destination::File(path.into())
                 }
-                Destination::File(path.into())
-            }
-            AppTarget::Name(name) => {
-                if let Some(path) = executable(name, &self.search, app_path) {
-                    Destination::File(path)
-                } else {
-                    let helper = self.powershell.as_deref().ok_or_else(missing)?;
-                    let apps = self.apps.get_or_try_init(|| start_apps(helper)).await?;
-                    let id = start_app(name, apps).ok_or_else(missing)?;
-                    Destination::Start(start_path(id))
+                AppTarget::Name(name) => {
+                    let roots = [
+                        "LOCALAPPDATA",
+                        "ProgramFiles",
+                        "ProgramFiles(x86)",
+                        "ProgramW6432",
+                    ]
+                    .into_iter()
+                    .filter_map(env::var_os)
+                    .map(PathBuf::from);
+                    let file = executable(name, &self.search, app_path)
+                        .or_else(|| installed_browser(name, roots));
+                    // A bare Copilot request can also name a packaged app or Edge
+                    // shortcut even when a standalone executable is installed.
+                    let start = if file.is_none() || name.eq_ignore_ascii_case("copilot") {
+                        let helper = self.powershell.as_deref().ok_or_else(|| {
+                            DesktopError::Unavailable("Cannot enumerate Windows Start apps".into())
+                        })?;
+                        let apps = self.apps.get_or_try_init(|| start_apps(helper)).await?;
+                        resolve_start_app(name, apps)?
+                    } else {
+                        None
+                    };
+                    match (file, start) {
+                        (Some(path), None) => Destination::File(path),
+                        (None, Some(id)) => Destination::Start(start_path(id)),
+                        (None, None) => return Err(missing()),
+                        (Some(_), Some(_)) => return Err(DesktopError::InvalidInput(
+                            "Ambiguous Copilot application. Specify an executable path or AppID."
+                                .into(),
+                        )),
+                    }
                 }
-            }
-        };
-        // Shell extensions and DDE can block. Do not leave a queued launch
-        // behind if the controller cancelled while waiting for a worker.
-        struct CancelOnDrop(Arc<AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
+            };
+        match shell_worker(CancellationToken::new(), move |ready| {
+            shell_execute(destination, ready)
+        })
+        .await?
+        {
+            DispatchDisposition::Dispatched => Ok(()),
+            _ => Err(DesktopError::Backend(
+                "Windows application launch uncertain".into(),
+            )),
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _guard = CancelOnDrop(cancelled.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            if !tx.is_closed() && !cancelled.load(Ordering::Acquire) {
-                let _ = tx.send(shell_execute(destination, &cancelled));
-            }
-        });
-        rx.await
-            .map_err(|error| DesktopError::Backend(error.to_string()))?
-            .map_err(backend)
     }
 }
 
@@ -106,7 +134,7 @@ ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name,AppID
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(backend)?;
+        .map_err(|error| DesktopError::Backend(format!("Get-StartApps: {error}")))?;
     if !output.status.success() {
         return Err(DesktopError::Backend(format!(
             "Get-StartApps: {}",
@@ -154,7 +182,7 @@ fn app_path(exe: &str) -> Option<PathBuf> {
     None
 }
 
-fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result<()> {
+fn shell_execute(destination: Destination, ready: &dyn Fn() -> bool) -> io::Result<()> {
     const COINIT_APARTMENTTHREADED: u32 = 2;
     const SEE_MASK_NOASYNC: u32 = 0x100;
     const SEE_MASK_FLAG_NO_UI: u32 = 0x400;
@@ -170,11 +198,8 @@ fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result
         ..Default::default()
     };
     let name = match destination {
-        Destination::File(path) => {
-            let name = wide(path);
-            info.file = name.as_ptr();
-            name
-        }
+        Destination::File(path) => wide(path),
+        Destination::Url(url) => wide(url),
         Destination::Start(id) => {
             let name = wide(id);
             info.mask |= SEE_MASK_INVOKEIDLIST;
@@ -189,15 +214,18 @@ fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result
             name
         }
     };
-    if cancelled.load(Ordering::Acquire) {
+    if info.item.is_null() {
+        info.file = name.as_ptr();
+    }
+    if !ready() {
         unsafe {
             CoTaskMemFree(info.item);
             CoUninitialize();
         }
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    // Do not request a process handle. A successful activation can reuse a
-    // running process. The API's BOOL is authoritative even in that case.
+    // The shell can reuse a running process. Success confirms dispatch only.
+    // Foreground verification needs a separate observation of the target HWND.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     let error = (ok == 0).then(io::Error::last_os_error);
     drop(name);
@@ -272,11 +300,26 @@ unsafe extern "system" {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn bare_copilot_requires_start_app_discovery_even_with_a_path_match() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Copilot.exe"), []).unwrap();
+        let launcher = Launcher {
+            search: vec![dir.path().to_owned()],
+            powershell: None,
+            apps: OnceCell::new(),
+        };
+        assert!(matches!(
+            launcher.launch("Copilot").await,
+            Err(DesktopError::Unavailable(reason)) if reason.contains("Start apps")
+        ));
+    }
+
     #[test]
     fn shell_reports_failed_activation_for_a_missing_executable() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("Missing Application.exe");
-        let error = shell_execute(Destination::File(missing), &AtomicBool::new(false)).unwrap_err();
+        let error = shell_execute(Destination::File(missing), &|| true).unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}");
     }
 }
