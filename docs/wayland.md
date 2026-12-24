@@ -31,7 +31,7 @@ Verified offline in container sessions invoked explicitly with `--session waylan
 | --- | --- | --- | --- |
 | **KDE Plasma (KWin 5.27.11)** | `org.kde.KWin.ScreenShot2` (`spectacle` fallback); `wlr-layer-shell` Pill/Popover and `StatusNotifierWatcher` tray | `protocol_version: 2`, `hud_visible: true`, `confirmation_available: false`, `hold: "free"` | Input injection `ok: false` (capture-only); Stage 3 actuation and Stage 4 trusted confirmation stay gated |
 | **Sway 1.10.1 (wlroots)** | `grim` capture (`HEADLESS-1`); `wlr-layer-shell` Pill rendered cleanly below the top bar | `hud_visible: true`, `confirmation_available: false`, clean foreground `daemon run` stop | Capture-only; Alpine container required host `/usr/share/fonts` for `cosmic-text` |
-| **GNOME Shell 46.0** | `xdg-desktop-portal` ScreenCast (opened lazily when capture is requested) | `protocol_version: 2`, `hud_visible: false`, `confirmation_available: false` | No `wlr-layer-shell` overlay on GNOME; input injection `ok: false`; Frame Tap sharing is not available when `hud_visible` is `false` |
+| **GNOME Shell 46.0** | `xdg-desktop-portal` ScreenCast (opened lazily when capture is requested); combined RemoteDesktop grant for pointer/keyboard input | `protocol_version: 2`, `hud_visible: false`, `confirmation_available: false` | No `wlr-layer-shell` overlay on GNOME; input injection resolves only with `wayland_input = true` + the opt-in read-only evdev monitor (`wayland_monitor = true`) proving physical takeover; Frame Tap sharing is not available when `hud_visible` is `false` |
 | **Hyprland (wlroots)** | `grim` with `hyprctl` output geometry and focused-window metadata (observation only) | `wlr-layer-shell` | Nested llvmpipe container lacks a usable output; physical-GPU reports welcome |
 
 On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `error: "no_ffmpeg"` with an explicit install hint.
@@ -46,6 +46,7 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 - `[control] wayland_restore_token = true` (default `false`) stores only the ScreenCast selection token in private user storage so repeated captures can skip re-selecting the screen. Turning it off performs zero token file I/O. Restoring a selection grants zero input or approval authority.
 - `[control] wayland_monitor = true` (default `false`) enables opt-in read-only evdev monitoring for physical interruption detection and deduplication. Without verified hardware `/dev/input/event*` monitoring on a live native compositor, Wayland stays strictly capture-only.
+- `[control] wayland_input = true` (default `false`) allows pointer and keyboard actuation through the combined `org.freedesktop.portal.RemoteDesktop` + `ScreenCast` session. It resolves only when the portal grant is approved **and** the opt-in read-only evdev monitor above proves physical takeover; otherwise Wayland stays strictly capture-only. Confirm cards remain `Unavailable` on GNOME (no overlay).
 
 ## KDE Plasma registration
 
@@ -53,6 +54,6 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 
 ## Stage 3 and Stage 4 gating on native Wayland
 
-Stage 3 native input actuation and Stage 4 trusted confirmation cards remain strictly gated behind independent per-compositor hardware proof (including physical `evdev` `t2 - t0 <= 100 ms` takeover latency). Container tests carry no `/dev/input/event*` devices, so native Wayland stays capture-only by default. On Wayland desktops exposing XWayland, `--session x11` provides full interactive confirmation and AT-SPI2 semantic reads (with live sampled window identity checks). Always pass `--session wayland` explicitly when testing native Wayland behavior, because automatic detection can select X11 when both are reachable.
+Stage 3 native input actuation and Stage 4 trusted confirmation cards remain strictly gated behind independent per-compositor hardware proof (including physical `evdev` `t2 - t0 <= 100 ms` takeover latency). Actuation resolves only when `wayland_input = true` and the evdev monitor is active; trusted confirmation stays unavailable on GNOME. Container tests carry no `/dev/input/event*` devices, so native Wayland stays capture-only by default. On Wayland desktops exposing XWayland, `--session x11` provides full interactive confirmation and AT-SPI2 semantic reads (with live sampled window identity checks). Always pass `--session wayland` explicitly when testing native Wayland behavior, because automatic detection can select X11 when both are reachable.
 
 Note: on Hide-only X11 environments without a compositor, `frame_tap` availability may differ between capability status and the native non-Hide exclusion check performed by the live sharing path.
