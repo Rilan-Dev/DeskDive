@@ -4,27 +4,27 @@ Updated: 2026-12-25
 
 ## Integration checkpoint
 
-PR #285's source changes are merged into the fork's integration branch and pushed.
+PR #285's source changes are merged into the fork integration branch and locally into development.
 
-- Workspace: `/home/techadmin/DeskDive-integration/pr220-review`
-- Branch: `integration/pr220-review`
-- Merge commit: `93adf7a58a4e6607f971e6e9ffe270dde453525b`
-- Parents: `52569538f1dc6e6ee3928484e99723c48a22486a` and upstream PR head `7b481527eec605a818c2c9bff2a689951989a71d`
-- Push verified at `origin/integration/pr220-review`.
-- Upstream PR #285 is CLOSED; no GitHub Actions run was created for the fork branch.
+- Integration merge: `93adf7a58a4e6607f971e6e9ffe270dde453525b`, pushed to `origin/integration/pr220-review`.
+- Development merge: `c35d58c`, with the tracker/docs commits preserved.
+- Both PR #285 merge parents are preserved. Upstream PR #285 is closed; no CI run was created for the fork branch.
+- Current upstream main was refreshed to `e2d5cd4`.
 
 ## Verified checks
 
-- `cargo check --locked --all-targets`: passed.
+- `cargo check --locked --all-targets`: passed in the integration workspace and after merging into development.
 - `cargo clippy --locked --all-targets -- -D warnings`: passed.
-- `cargo fmt --all -- --check` and `git diff --check`: passed.
-- `cargo test --locked --lib`: 628 passed, 3 ignored.
-- `cargo test --locked --test control_suite --test cli_suite --test contracts_suite`: control 210 passed, CLI 81 passed, contracts 52 passed.
-- Transcript regression: passed. Turkish locale catalog slot regression: passed.
+- Formatting and `git diff --check`: passed.
+- Full library suite: 628 passed, 3 ignored.
+- Control suite: 210 passed; CLI suite: 81 passed; contracts suite: 52 passed.
+- Transcript regression and Turkish locale-slot regression: passed.
 
 ## Next
 
-1. Review all remaining upstream PRs and record each disposition against the current mirror.
-2. Audit A01–A20 and the autonomous feature branch without wholesale-merging its broad removals.
-3. Inspect the Windows voice commit as a reference, then map V01–V10 to source and tests.
-4. Keep production NO-GO until cross-platform CI, Windows physical acceptance, artifact, and rollback gates pass.
+1. Map the 20 tracked upstream PRs to their final status in `UPSTREAM_PR_ASSESSMENT.md`; five remain deferred/open (#10, #46, #154, #226, #228).
+2. Audit A01–A20 against current source. The branch named `feature/autonomous-task-execution` contains no task-execution feature relative to origin/main; only the voice barge-in commit.
+3. Map V01–V10 to implementation/tests and retain physical Windows acceptance as a release gate.
+4. Do not publish development or create a release until the current branch's regression/CI and release gates pass.
+
+Production release remains NO-GO.

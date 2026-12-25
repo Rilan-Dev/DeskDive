@@ -19,7 +19,11 @@ Action-block limits are safety and provider-contract concerns. Do not simply rai
 - `src/models/brain/tools.rs`
 - `src/models/exchange/interactive.rs`
 
-The autonomous feature branch was compared against `development/autonomous-agent`: the diff spans about 70 files and includes thousands of removals across platform drivers, HUD, TUI and tests. Do not merge it wholesale. Isolate feature commits and review each against the current architecture first. The Windows voice commit b16250e is a small opt-in RMS-ratio/trace change in `src/models/brain/echo.rs`; it preserves the default 1.5 threshold, but still needs dedicated tests and Windows acceptance before reuse.
+## Branch audit
+
+`origin/feature/autonomous-task-execution` is based on `origin/main` and differs from it only by commit b16250e: 17 lines in `src/models/brain/echo.rs` adding bounded `DESKDIVE_BARGE_IN_RMS_RATIO` (default remains 1.5) and opt-in RMS trace diagnostics. It contains no autonomous task execution implementation despite the branch name. The earlier huge diff against `development/autonomous-agent` came from comparing different upstream histories, not thousands of feature changes. Do not merge it as an autonomous implementation.
+
+The Windows voice commit still needs dedicated tests and physical acceptance. It does not change the default threshold or authorization, but no evidence was gathered for ongoing microphone capture, interrupt races, or Windows devices.
 
 ## Safety invariants
 
