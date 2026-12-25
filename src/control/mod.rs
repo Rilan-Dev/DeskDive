@@ -615,6 +615,42 @@ pub enum SessionEvent {
     Error(String),
 }
 
+/// Why a committed speech transcript was ignored instead of dispatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptIgnoreReason {
+    WakeWordNotMatched,
+    EmptyCommand,
+    NotAddressed,
+    Reviewing,
+    StaleGeneration,
+    AuthorityBusy,
+}
+
+impl TranscriptIgnoreReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WakeWordNotMatched => "wake word not matched",
+            Self::EmptyCommand => "empty command",
+            Self::NotAddressed => "not addressed to DeskDive",
+            Self::Reviewing => "confirmation review in progress",
+            Self::StaleGeneration => "superseded by newer state",
+            Self::AuthorityBusy => "another controller holds authority",
+        }
+    }
+}
+
+/// Opt-in terminal transcript feedback for standalone voice sessions.
+/// Never written to `daemon.log` and never exposed over MCP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptEvent {
+    Partial(String),
+    Final(String),
+    Ignored {
+        text: String,
+        reason: TranscriptIgnoreReason,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseCause {
@@ -1028,6 +1064,7 @@ pub struct ControlHandle {
     controls: mpsc::Sender<Control>,
     requests: mpsc::Sender<Request>,
     outcomes: broadcast::Sender<ReviewOutcome>,
+    transcripts: broadcast::Sender<TranscriptEvent>,
 }
 
 pub async fn start_control(
@@ -1102,6 +1139,7 @@ impl ControlHandle {
         let brain_disabled = crate::models::brain::is_disabled(&models.brain);
         let mut owner = owner::Owner::new(config, desktop, overlay, audio, models, runtime);
         let outcomes = owner.outcomes.clone();
+        let transcripts = owner.transcripts.clone();
         owner.listen();
         owner.present().await?;
         owner.refresh_local_panel();
@@ -1112,6 +1150,7 @@ impl ControlHandle {
             controls,
             requests,
             outcomes,
+            transcripts,
         })
     }
 }
@@ -1297,6 +1336,11 @@ impl ControlHandle {
     /// ```
     pub fn review_outcomes(&self) -> broadcast::Receiver<ReviewOutcome> {
         self.outcomes.subscribe()
+    }
+
+    /// Subscribe to opt-in speech transcript feedback for a standalone console.
+    pub fn transcripts(&self) -> broadcast::Receiver<TranscriptEvent> {
+        self.transcripts.subscribe()
     }
 
     pub async fn cancel_review(&self, review_id: u64) -> Result<(), ControlError> {

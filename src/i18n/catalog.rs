@@ -4534,7 +4534,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "bildirilen aygıtlar: {devices} (yalnızca pasif sorgu)",
         ],
         FrameTapLiveBadge => [
-            "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE",
+            "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE", "CANLI",
         ],
         FrameTapSharing => [
             "Sharing clean frames locally",
@@ -4545,6 +4545,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Compartilhando quadros limpos localmente",
             "Локальный обмен чистыми кадрами",
             "Lokale Freigabe sauberer Bilder",
+            "Temiz kareler yerel olarak paylaşılıyor",
         ],
         FrameTapRevoked => [
             "Local frame sharing stopped",
@@ -4555,6 +4556,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Compartilhamento local encerrado",
             "Локальный обмен кадрами остановлен",
             "Lokale Bildfreigabe gestoppt",
+            "Yerel kare paylaşımı durduruldu",
         ],
         ExternalWorking => [
             "External client working",
@@ -4565,6 +4567,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Cliente externo em execução",
             "Внешний клиент работает",
             "Externer Client arbeitet",
+            "Harici istemci çalışıyor",
         ],
         ExternalHeld => [
             "Input held",
@@ -4575,6 +4578,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Entrada mantida",
             "Ввод удерживается",
             "Eingabe gehalten",
+            "Giriş tutuluyor",
         ],
         ExternalReleasePending => [
             "Waiting for input release",
@@ -4585,6 +4589,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Aguardando liberação da entrada",
             "Ожидание освобождения ввода",
             "Warten auf Eingabefreigabe",
+            "Girişin bırakılması bekleniyor",
         ],
         ConfirmationUnavailable => [
             "Local confirmation unavailable on this overlay",
@@ -4595,6 +4600,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Confirmação local indisponível nesta sobreposição",
             "Локальное подтверждение недоступно на этом слое",
             "Lokale Bestätigung auf diesem Overlay nicht verfügbar",
+            "Bu katmanda yerel onay kullanılamıyor",
         ],
         HudAutoHidden => [
             "Overlay hidden; trusted confirmation unavailable",
@@ -4605,6 +4611,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Sobreposição oculta; confirmação local indisponível",
             "Слой скрыт; локальное подтверждение недоступно",
             "Overlay ausgeblendet; lokale Bestätigung nicht verfügbar",
+            "Katman gizlendi; güvenilir onay kullanılamıyor",
         ],
         CompanionConnected => [
             "Companion connected",
@@ -4615,6 +4622,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Complemento conectado",
             "Компаньон подключен",
             "Begleitdienst verbunden",
+            "Yardımcı bağlandı",
         ],
         CompanionDisconnected => [
             "Companion disconnected",
@@ -4625,6 +4633,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Complemento desconectado",
             "Компаньон отключен",
             "Begleitdienst getrennt",
+            "Yardımcının bağlantısı kesildi",
         ],
         SpeechGateOpen => [
             "Voice forwarding open",
@@ -4635,6 +4644,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Encaminhamento de voz aberto",
             "Передача речи открыта",
             "Sprachweiterleitung offen",
+            "Konuşma algılanıyor",
         ],
         SpeechGateClosed => [
             "Voice forwarding closed",
@@ -4645,6 +4655,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Encaminhamento de voz fechado",
             "Передача речи закрыта",
             "Sprachweiterleitung geschlossen",
+            "Konuşma algılanmıyor",
         ],
         SpeechGateStale => [
             "Voice forwarding paused (signal expired)",
@@ -4655,6 +4666,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Encaminhamento de voz pausado (sinal expirado)",
             "Передача речи приостановлена (сигнал устарел)",
             "Sprachweiterleitung pausiert (Signal abgelaufen)",
+            "Eski konuşma algılaması yok sayıldı",
         ],
         PolicyAppNotAllowed => [
             "Blocked by policy: app is not on the allowlist",
@@ -4665,6 +4677,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: aplicativo não permitido",
             "Отклонено политикой: приложение не в списке разрешенных",
             "Durch Richtlinie blockiert: App nicht freigegeben",
+            "Bu uygulama için eyleme izin verilmiyor",
         ],
         PolicyUrlHostNotAllowed => [
             "Blocked by policy: host is not on the allowlist",
@@ -4675,6 +4688,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: host não permitido",
             "Отклонено политикой: хост не в списке разрешенных",
             "Durch Richtlinie blockiert: Host nicht freigegeben",
+            "Bu URL ana bilgisayarına izin verilmiyor",
         ],
         PolicyActionNotAllowed => [
             "Blocked by policy: action is not allowed",
@@ -4685,6 +4699,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: ação não permitida",
             "Отклонено политикой: действие запрещено",
             "Durch Richtlinie blockiert: Aktion nicht erlaubt",
+            "Bu eyleme izin verilmiyor",
         ],
         PolicyIdentityUnavailable => [
             "Blocked by policy: target identity could not be verified",
@@ -4695,6 +4710,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: identidade do destino indisponível",
             "Отклонено политикой: не удалось проверить цель",
             "Durch Richtlinie blockiert: Zielidentität nicht prüfbar",
+            "İşlem kimliği doğrulanamadı",
         ],
         PolicyProtectedEntry => [
             "Blocked by policy: protected input field is active",
@@ -4705,6 +4721,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: campo protegido ativo",
             "Отклонено политикой: активно защищенное поле ввода",
             "Durch Richtlinie blockiert: geschütztes Eingabefeld aktiv",
+            "Korumalı giriş alanında eylem engellendi",
         ],
         PolicyEntryEvidenceRequired => [
             "Blocked by policy: input field safety check is unavailable",
@@ -4715,6 +4732,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: falta verificação do campo de entrada",
             "Отклонено политикой: нет подтверждения безопасности поля ввода",
             "Durch Richtlinie blockiert: Eingabefeld nicht verifiziert",
+            "Giriş alanı kanıtı gerekli",
         ],
         PolicyExternalDenied => [
             "Blocked by external policy evaluator",
@@ -4725,6 +4743,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pelo avaliador de política externo",
             "Отклонено внешней проверкой политики",
             "Durch externen Richtlinienprüfer blockiert",
+            "Harici politika denetimi eylemi reddetti",
         ],
         PolicyEvaluatorUnavailable => [
             "Blocked by policy: external evaluator is unavailable",
@@ -4735,6 +4754,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: avaliador externo indisponível",
             "Отклонено политикой: внешняя проверка недоступна",
             "Durch Richtlinie blockiert: externer Prüfer nicht verfügbar",
+            "Politika değerlendiricisi kullanılamıyor",
         ],
         PolicyExpired => [
             "Blocked by policy: decision expired before dispatch",
@@ -4745,6 +4765,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela política: decisão expirou antes da execução",
             "Отклонено политикой: решение устарело до выполнения",
             "Durch Richtlinie blockiert: Entscheidung vor Ausführung abgelaufen",
+            "Politika onayının süresi doldu",
         ],
         PolicyReviewActionRestricted => [
             "Review required: action restricted by policy",
@@ -4755,6 +4776,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Revisão necessária: ação restrita pela política",
             "Нужна проверка: действие ограничено политикой",
             "Prüfung nötig: Aktion durch Richtlinie eingeschränkt",
+            "İnceleme onayı yalnızca eşleşen eylem için geçerli",
         ],
         PolicyReviewEvaluatorRequested => [
             "Review required: requested by external evaluator",
@@ -4765,6 +4787,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Revisão necessária: solicitada pelo avaliador externo",
             "Нужна проверка: запрошено внешней проверкой",
             "Prüfung nötig: vom externen Prüfer angefordert",
+            "Politika değerlendiricisi inceleme istedi",
         ],
         LogClientOverrideNotice => [
             "Logging settings apply to this client. The running daemon keeps its current settings.",
@@ -4775,6 +4798,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "As configurações de log valem apenas para este cliente. O daemon em execução mantém a configuração atual.",
             "Параметры журнала действуют только для этого клиента. Работающий демон сохраняет текущие настройки.",
             "Die Protokolleinstellungen gelten nur für diesen Client. Der laufende Daemon behält seine bisherigen Einstellungen.",
+            "İstemci ayar geçersiz kılmaları etkin",
         ],
         StatusPausedError => [
             "Paused after runtime error",
@@ -4785,6 +4809,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Pausado após erro de execução",
             "Пауза после ошибки выполнения",
             "Nach Laufzeitfehler pausiert",
+            "Hata nedeniyle duraklatıldı",
         ],
         StatusPausedErrorShort => [
             "Error pause",
@@ -4795,6 +4820,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Pausa erro",
             "Пауза ошибки",
             "Fehlerpause",
+            "Hata nedeniyle duraklatıldı",
         ],
     };
     rows[col(locale)]
@@ -9102,7 +9128,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "bildirilen aygitlar: {devices} (yalnizca pasif sorgu)",
         ],
         FrameTapLiveBadge => [
-            "LIVE", "Shishi", "Kyouyu", "Gongyu", "VIVO", "VIVO", "EFIR", "LIVE",
+            "LIVE", "Shishi", "Kyouyu", "Gongyu", "VIVO", "VIVO", "EFIR", "LIVE", "CANLI",
         ],
         FrameTapSharing => [
             "Sharing clean frames locally",
@@ -9113,6 +9139,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Compartilhando quadros limpos localmente",
             "Lokalnyi obmen chistymi kadrami",
             "Lokale Freigabe sauberer Bilder",
+            "Temiz kareler yerel olarak paylasiliyor",
         ],
         FrameTapRevoked => [
             "Local frame sharing stopped",
@@ -9123,6 +9150,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Compartilhamento local encerrado",
             "Lokalnyi obmen kadrami ostanovlen",
             "Lokale Bildfreigabe gestoppt",
+            "Yerel kare paylasimi durduruldu",
         ],
         ExternalWorking => [
             "External client working",
@@ -9133,6 +9161,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Cliente externo em execucao",
             "Vneshnii klient rabotaet",
             "Externer Client arbeitet",
+            "Harici istemci calisiyor",
         ],
         ExternalHeld => [
             "Input held",
@@ -9143,6 +9172,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Entrada mantida",
             "Vvod uderzhivaetsya",
             "Eingabe gehalten",
+            "Giris tutuluyor",
         ],
         ExternalReleasePending => [
             "Waiting for input release",
@@ -9153,6 +9183,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Aguardando liberacao da entrada",
             "Ozhidanie osvobozhdeniya vvoda",
             "Warten auf Eingabefreigabe",
+            "Girisin birakilmasi bekleniyor",
         ],
         ConfirmationUnavailable => [
             "Local confirmation unavailable on this overlay",
@@ -9163,6 +9194,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Confirmacao local indisponivel nesta sobreposicao",
             "Lokalnoe podtverzhdenie nedostupno na etom sloe",
             "Lokale Bestaetigung auf diesem Overlay nicht verfuegbar",
+            "Bu katmanda yerel onay kullanilamiyor",
         ],
         HudAutoHidden => [
             "Overlay hidden; trusted confirmation unavailable",
@@ -9173,6 +9205,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sobreposicao oculta; confirmacao local indisponivel",
             "Sloi skryt; lokalnoe podtverzhdenie nedostupno",
             "Overlay ausgeblendet; lokale Bestaetigung nicht verfuegbar",
+            "Katman gizlendi; guvenilir onay kullanilamiyor",
         ],
         CompanionConnected => [
             "Companion connected",
@@ -9183,6 +9216,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Complemento conectado",
             "Kompanon podklyuchen",
             "Begleitdienst verbunden",
+            "Yardimci baglandi",
         ],
         CompanionDisconnected => [
             "Companion disconnected",
@@ -9193,6 +9227,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Complemento desconectado",
             "Kompanon otklyuchen",
             "Begleitdienst getrennt",
+            "Yardimcinin baglantisi kesildi",
         ],
         SpeechGateOpen => [
             "Voice forwarding open",
@@ -9203,6 +9238,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Encaminhamento de voz aberto",
             "Peredacha rechi otkryta",
             "Sprachweiterleitung offen",
+            "Konusma algilaniyor",
         ],
         SpeechGateClosed => [
             "Voice forwarding closed",
@@ -9213,6 +9249,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Encaminhamento de voz fechado",
             "Peredacha rechi zakryta",
             "Sprachweiterleitung geschlossen",
+            "Konusma algilanmiyor",
         ],
         SpeechGateStale => [
             "Voice forwarding paused (signal expired)",
@@ -9223,6 +9260,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Encaminhamento de voz pausado (sinal expirado)",
             "Peredacha rechi priostanovlena (signal ustarel)",
             "Sprachweiterleitung pausiert (Signal abgelaufen)",
+            "Eski konusma algilamasi yok sayildi",
         ],
         PolicyAppNotAllowed => [
             "Blocked by policy: app is not on the allowlist",
@@ -9233,6 +9271,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: aplicativo nao permitido",
             "Otkloneno politikoi: prilozhenie ne v spiske razreshennykh",
             "Durch Richtlinie blockiert: App nicht freigegeben",
+            "Bu uygulama icin eyleme izin verilmiyor",
         ],
         PolicyUrlHostNotAllowed => [
             "Blocked by policy: host is not on the allowlist",
@@ -9243,6 +9282,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: host nao permitido",
             "Otkloneno politikoi: khost ne v spiske razreshennykh",
             "Durch Richtlinie blockiert: Host nicht freigegeben",
+            "Bu URL ana bilgisayarina izin verilmiyor",
         ],
         PolicyActionNotAllowed => [
             "Blocked by policy: action is not allowed",
@@ -9253,6 +9293,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: acao nao permitida",
             "Otkloneno politikoi: deistvie zapreshcheno",
             "Durch Richtlinie blockiert: Aktion nicht erlaubt",
+            "Bu eyleme izin verilmiyor",
         ],
         PolicyIdentityUnavailable => [
             "Blocked by policy: target identity could not be verified",
@@ -9263,6 +9304,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: identidade do destino indisponivel",
             "Otkloneno politikoi: ne udalos proverit tsel",
             "Durch Richtlinie blockiert: Zielidentitaet nicht pruefbar",
+            "Islem kimligi dogrulanamadi",
         ],
         PolicyProtectedEntry => [
             "Blocked by policy: protected input field is active",
@@ -9273,6 +9315,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: campo protegido ativo",
             "Otkloneno politikoi: aktivno zashchishchennoe pole vvoda",
             "Durch Richtlinie blockiert: geschuetztes Eingabefeld aktiv",
+            "Korumali giris alaninda eylem engellendi",
         ],
         PolicyEntryEvidenceRequired => [
             "Blocked by policy: input field safety check is unavailable",
@@ -9283,6 +9326,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: falta verificacao do campo de entrada",
             "Otkloneno politikoi: net podtverzhdeniya bezopasnosti polya vvoda",
             "Durch Richtlinie blockiert: Eingabefeld nicht verifiziert",
+            "Giris alani kaniti gerekli",
         ],
         PolicyExternalDenied => [
             "Blocked by external policy evaluator",
@@ -9293,6 +9337,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pelo avaliador de politica externo",
             "Otkloneno vneshnei proverkoi politiki",
             "Durch externen Richtlinienpruefer blockiert",
+            "Harici politika denetimi eylemi reddetti",
         ],
         PolicyEvaluatorUnavailable => [
             "Blocked by policy: external evaluator is unavailable",
@@ -9303,6 +9348,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: avaliador externo indisponivel",
             "Otkloneno politikoi: vneshnyaya proverka nedostupna",
             "Durch Richtlinie blockiert: externer Pruefer nicht verfuegbar",
+            "Politika degerlendiricisi kullanilamiyor",
         ],
         PolicyExpired => [
             "Blocked by policy: decision expired before dispatch",
@@ -9313,6 +9359,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bloqueado pela politica: decisao expirou antes da execucao",
             "Otkloneno politikoi: reshenie ustarelo do vypolneniya",
             "Durch Richtlinie blockiert: Entscheidung vor Ausfuehrung abgelaufen",
+            "Politika onayinin suresi doldu",
         ],
         PolicyReviewActionRestricted => [
             "Review required: action restricted by policy",
@@ -9323,6 +9370,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Revisao necessaria: acao restrita pela politica",
             "Nuzhna proverka: deistvie ogranicheno politikoi",
             "Pruefung noetig: Aktion durch Richtlinie eingeschraenkt",
+            "Inceleme onayi yalnizca eslesen eylem icin gecerli",
         ],
         PolicyReviewEvaluatorRequested => [
             "Review required: requested by external evaluator",
@@ -9333,6 +9381,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Revisao necessaria: solicitada pelo avaliador externo",
             "Nuzhna proverka: zaprosheno vneshnei proverkoi",
             "Pruefung noetig: vom externen Pruefer angefordert",
+            "Politika degerlendiricisi inceleme istedi",
         ],
         LogClientOverrideNotice => [
             "Logging settings apply to this client. The running daemon keeps its current settings.",
@@ -9343,6 +9392,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "As configuracoes de log valem apenas para este cliente. O daemon em execucao mantem a configuracao atual.",
             "Parametry zhurnala deistvuyut tolko dlya etogo klienta. Rabotayushchii demon sokhranyaet tekushchie nastroiki.",
             "Die Protokolleinstellungen gelten nur fuer diesen Client. Der laufende Daemon behaelt seine bisherigen Einstellungen.",
+            "Istemci ayar gecersiz kilmalari etkin",
         ],
         StatusPausedError => [
             "Paused after runtime error",
@@ -9353,6 +9403,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pausado apos erro de ejecucao",
             "Pauza posle oshibki vypolneniya",
             "Nach Laufzeitfehler pausiert",
+            "Hata nedeniyle duraklatildi",
         ],
         StatusPausedErrorShort => [
             "Error pause",
@@ -9363,6 +9414,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pausa erro",
             "Pauza oshibki",
             "Fehlerpause",
+            "Hata nedeniyle duraklatildi",
         ],
     };
     rows[col(locale)]
