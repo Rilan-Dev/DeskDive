@@ -1,6 +1,6 @@
 # Implementation Tracker
 
-Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING.
+Updated: 2026-12-26. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING.
 
 ## Integration and release
 
@@ -8,8 +8,8 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 |---|---|---|
 | G06 upstream PR integration | PARTIAL | 14 of 20 scoped PRs integrated; #225 superseded by upstream commit 0bf4317; five remain pending/deferred (#10, #46, #154, #226, #228). See full matrix. |
 | G07 AlmaLinux environment | PARTIAL | cargo check --locked --all-targets passed on integration and development branches; native Mac/Windows verification remains separate. |
-| G08 regression pipeline | PARTIAL | Local all-target Clippy passed; lib 628 passed/3 ignored; control 210, CLI 81, contracts 52 passed. Follow-up integration suites passed: config 44, host 37 (1 ignored), HUD 45, telemetry/i18n 12. No CI run exists for merge commit 93adf7a. |
-| G09 custom autonomous enhancements | PARTIAL | Active worktree at /docker/DeskDive-autonomous contains uncommitted objective lifecycle and multi-block tests. Exact transcript regression and full control suite pass after turn-scoping settlement; production Clippy passes. Library run: Host-native library suite passed 615/615 (3 ignored). Docker library run was 614 passed, 1 subprocess PID test failed, 3 ignored; exact test passed host-native, so retain as a Docker-only process-reaping difference. Recovery and objective verification remain unproven. |
+| G08 regression pipeline | PARTIAL | On runtime feature HEAD `e8c0c8cbb177509603276ff8e545f1f24fb86f12`, default and Wayland all-target Clippy and production `--lib --bins` Clippy pass. Latest default suites: block 25/25, control 206/206, surface loopback 105 passed/1 ignored, library 627 passed/3 ignored. Compound stress has 6 pass/1 fail/1 ignored because Xvfb is absent. CI run 51855733486 is queued for this exact feature-branch SHA; it is not yet a result for development branch. |
+| G09 custom autonomous enhancements | PARTIAL | Runtime lifecycle/tests committed as `442b624` and published on `feature/autonomous-task-execution`; security cleanup `66c32d3` is also published. The state is in-memory only; durable checkpoint/resume, automatic recovery, and an independent objective verifier remain incomplete. Provider-driven 8-block/24-action mocks pass; they are not live desktop acceptance. |
 | G10 upstream synchronization | PENDING | No six-hour sync workflow verified. |
 | G11 superseded patch detection | PENDING | No automated disposition check verified. |
 | G12 custom Windows binary | PENDING | No release artifact built. |
@@ -18,13 +18,13 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 | G15 automated PR assessment | PARTIAL | Manual PR status/diff inventory exists; automated assessment not verified. |
 | G16 rollback | PENDING | No tested custom release rollback. |
 | G17 historical PR audit | PENDING | Not performed. |
-| G18 cross-platform compatibility | PARTIAL | Local Linux compile, Clippy and targeted tests pass; Windows/macOS CI and physical acceptance are not verified. |
+| G18 cross-platform compatibility | PARTIAL | Linux Clippy and targeted tests pass; cross-platform CI is queued on feature SHA `e8c0c8cbb177509603276ff8e545f1f24fb86f12`. Windows/macOS CI and physical acceptance are not yet verified. |
 
 ## Agent and voice requirements
 
 | Requirement set | Status | Evidence |
 |---|---|---|
-| A01–A20 | PARTIAL | Lifecycle model and bounded multi-block tests are in the active worktree; its full control suite passes (206/206), production Clippy passes, and the objective lifecycle unit test passed in the library run. One subprocess PID test failed twice in Docker, while the exact host-native rerun and full host-native library suite passed. Requirement mapping, recovery and objective-verification coverage remain pending. |
+| A01–A20 | PARTIAL | In-memory turn-scoped lifecycle, terminal cancellation, turn-matched settlement, and 8-block/24-action mock coverage are in runtime commit `442b624` (feature HEAD `e8c0c8c`). Library 627/627 and control 206/206 pass; no durable checkpoint/resume, task-level recovery, or independent objective verification is wired. Host-native subprocess PID regression passes; Docker result remains an environment/reaping discrepancy. |
 | V01–V10 | PARTIAL | Commit b16250e changes the opt-in RMS barge-in threshold/trace diagnostics. No repeated physical Windows acceptance. |
 | T01–T20 | PENDING | No real desktop acceptance evidence recorded. |
 
