@@ -1285,6 +1285,17 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         if matches!(command, Command::Run { dev: true, .. }) {
             return Err("--dev requires a standalone session. A daemon is already running.".into());
         }
+        if matches!(
+            command,
+            Command::Run {
+                transcript: true,
+                ..
+            }
+        ) {
+            return Err(
+                "--transcript requires a standalone session. A daemon is already running.".into(),
+            );
+        }
         if cli.hud.is_some() {
             let status = host.daemon_status().await?;
             if let Some(state) = status.session.supervision
@@ -1343,8 +1354,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     let host = server.as_ref().map(DaemonServer::host);
     let work = async {
         match command {
-            Command::Run { prompt, .. } => {
-                interactive::run(host.unwrap().control(), prompt, hud_locale).await?;
+            Command::Run {
+                prompt, transcript, ..
+            } => {
+                interactive::run(host.unwrap().control(), prompt, hud_locale, transcript).await?;
             }
             Command::Bench { output, .. } => {
                 let session = match (host, &attached) {
@@ -1575,6 +1588,22 @@ fn main() -> ExitCode {
             )
             .exit();
     }
+    if json
+        && matches!(
+            cli.command,
+            Some(Command::Run {
+                transcript: true,
+                ..
+            })
+        )
+    {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--transcript cannot be used with --json",
+            )
+            .exit();
+    }
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -1653,6 +1682,7 @@ mod tests {
             prompt: None,
             text_only: false,
             dev: false,
+            transcript: false,
             headless: false,
         };
         let bench = Command::Bench {

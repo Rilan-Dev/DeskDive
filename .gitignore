@@ -3,9 +3,7 @@
 **/*.rs.bk
 
 # Environment and credentials
-.env
 *.env
-.env.*
 *.key
 *.pem
 
@@ -18,3 +16,5 @@ __pycache__/
 # OS metadata
 .DS_Store
 Thumbs.db
+config.bat
+node_modules
