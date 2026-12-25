@@ -9,7 +9,7 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 | G06 upstream PR integration | PARTIAL | 14 of 20 scoped PRs integrated; #225 superseded by upstream commit 0bf4317; five remain pending/deferred (#10, #46, #154, #226, #228). See full matrix. |
 | G07 AlmaLinux environment | PARTIAL | cargo check --locked --all-targets passed on integration and development branches; native Mac/Windows verification remains separate. |
 | G08 regression pipeline | PARTIAL | Local all-target Clippy passed; lib 628 passed/3 ignored; control 210, CLI 81, contracts 52 passed. Follow-up integration suites passed: config 44, host 37 (1 ignored), HUD 45, telemetry/i18n 12. No CI run exists for merge commit 93adf7a. |
-| G09 custom autonomous enhancements | PARTIAL | Active worktree at /docker/DeskDive-autonomous contains uncommitted objective lifecycle and multi-block tests. Exact transcript regression and full control suite pass after turn-scoping settlement; Clippy/library rerun pending. Recovery and objective verification remain unproven. |
+| G09 custom autonomous enhancements | PARTIAL | Active worktree at /docker/DeskDive-autonomous contains uncommitted objective lifecycle and multi-block tests. Exact transcript regression and full control suite pass after turn-scoping settlement; production Clippy passes. Library run: 614 passed, 1 unrelated subprocess PID test failed, 3 ignored; isolated rerun pending. Recovery and objective verification remain unproven. |
 | G10 upstream synchronization | PENDING | No six-hour sync workflow verified. |
 | G11 superseded patch detection | PENDING | No automated disposition check verified. |
 | G12 custom Windows binary | PENDING | No release artifact built. |
@@ -24,7 +24,7 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 
 | Requirement set | Status | Evidence |
 |---|---|---|
-| A01–A20 | PARTIAL | Lifecycle model and bounded multi-block tests are in the active worktree; its full control suite passes (206/206). Individual requirement mapping, library/Clippy reruns, recovery and objective-verification coverage remain pending. |
+| A01–A20 | PARTIAL | Lifecycle model and bounded multi-block tests are in the active worktree; its full control suite passes (206/206), production Clippy passes, and the objective lifecycle unit test passed in the library run. One unrelated subprocess PID test failed; isolated rerun pending. Requirement mapping, recovery and objective-verification coverage remain pending. |
 | V01–V10 | PARTIAL | Commit b16250e changes the opt-in RMS barge-in threshold/trace diagnostics. No repeated physical Windows acceptance. |
 | T01–T20 | PENDING | No real desktop acceptance evidence recorded. |
 
