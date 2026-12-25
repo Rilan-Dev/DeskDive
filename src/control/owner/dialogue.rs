@@ -82,6 +82,7 @@ pub(super) enum VoiceInput {
     Raw(Option<Result<SpeechEvent, ModelError>>),
     Decided {
         origin: ProvisionalOrigin,
+        raw: String,
         text: String,
         accepted: bool,
     },

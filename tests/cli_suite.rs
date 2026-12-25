@@ -48,7 +48,14 @@ fn help_describes_all_four_commands_and_their_options() {
         ),
         (
             vec!["run", "--help"],
-            vec!["--config", "--prompt", "--text-only", "--headless", "--dev"],
+            vec![
+                "--config",
+                "--prompt",
+                "--text-only",
+                "--headless",
+                "--dev",
+                "--transcript",
+            ],
         ),
         (vec!["doctor", "--help"], vec!["--config", "--json"]),
         (
@@ -103,6 +110,37 @@ fn dev_trace_is_not_a_global_daemon_or_mcp_option() {
         &["deskdive", "mcp", "--dev"],
         &["deskdive", "daemon", "run", "--dev"],
         &["deskdive", "doctor", "--json", "--dev"],
+    ] {
+        assert!(
+            matches!(deskdive::cli::Cli::try_parse_from(args),
+            Err(err) if err.kind() == ErrorKind::UnknownArgument),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn transcript_echo_conflicts_with_json_on_either_side_of_run() {
+    for args in [
+        ["run", "--transcript", "--json"],
+        ["--json", "run", "--transcript"],
+    ] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--transcript") && stderr.contains("--json"));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn transcript_echo_is_not_a_global_daemon_or_mcp_option() {
+    use clap::{Parser, error::ErrorKind};
+    for args in [
+        &["deskdive", "--transcript", "mcp"][..],
+        &["deskdive", "mcp", "--transcript"],
+        &["deskdive", "daemon", "run", "--transcript"],
+        &["deskdive", "doctor", "--json", "--transcript"],
     ] {
         assert!(
             matches!(deskdive::cli::Cli::try_parse_from(args),
@@ -2810,6 +2848,31 @@ async fn attached_run_survives_a_closed_stderr() {
     )
     .await;
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_run_rejects_transcript_echo_after_read_only_status() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    let status = serde_json::from_value(serde_json::json!({
+        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+    })).unwrap();
+    let output = ipc_command(
+        "run",
+        &["--transcript", "--headless", "--prompt", "hello"],
+        IpcRequest::StatusCurrent,
+        IpcResponse::Status(status),
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("--transcript") && stderr.contains("standalone"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("[transcript]"));
+    assert!(output.stdout.is_empty());
 }
 
 #[cfg(unix)]

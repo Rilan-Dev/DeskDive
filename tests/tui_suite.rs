@@ -413,7 +413,7 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
     assert_eq!(MsgKey::ALL.len(), 446);
     assert_eq!(
         Locale::ALL.map(Locale::tag),
-        ["en", "zh-CN", "ja", "ko", "es", "pt-BR", "ru", "de"]
+        ["en", "zh-CN", "ja", "ko", "es", "pt-BR", "ru", "de", "tr"]
     );
     let (_dir, _path, mut app) = fixture("");
     for locale in Locale::ALL {

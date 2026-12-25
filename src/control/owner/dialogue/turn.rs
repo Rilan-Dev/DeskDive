@@ -1123,6 +1123,18 @@ impl Owner {
         }
     }
 
+    fn emit_transcript(&self, event: TranscriptEvent) {
+        if self.transcripts.receiver_count() > 0 {
+            let _ = self.transcripts.send(event);
+        }
+    }
+
+    fn emit_ignored(&self, text: String, reason: TranscriptIgnoreReason) {
+        if !text.trim().is_empty() {
+            self.emit_transcript(TranscriptEvent::Ignored { text, reason });
+        }
+    }
+
     pub(in crate::control::owner) fn partial(&mut self, text: String) {
         if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
             return;
@@ -1143,7 +1155,7 @@ impl Owner {
         let deadline = ctx.deadline;
         let decision = self.models.decider.addressability_with_context(
             ctx,
-            check_text,
+            check_text.clone(),
             self.context.decider_projection().to_vec(),
         );
         let cancel = token.drop_guard();
@@ -1157,6 +1169,7 @@ impl Owner {
             );
             VoiceInput::Decided {
                 origin,
+                raw: check_text,
                 text: command_text,
                 accepted,
             }
@@ -1172,18 +1185,27 @@ impl Owner {
             VoiceInput::Raw(event) => event,
             VoiceInput::Decided {
                 origin,
+                raw,
                 text,
                 accepted,
             } => {
-                if !accepted
-                    || origin != self.provisional_origin()
-                    || !self.authority.is_active()
-                    || self.status.state == Reviewing
-                    || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
-                {
+                let ignored = if !accepted {
+                    Some(TranscriptIgnoreReason::NotAddressed)
+                } else if origin != self.provisional_origin() || !self.authority.is_active() {
+                    Some(TranscriptIgnoreReason::StaleGeneration)
+                } else if self.status.state == Reviewing {
+                    Some(TranscriptIgnoreReason::Reviewing)
+                } else if self.voice_grant.is_none() && self.authority.current_owner().is_some() {
+                    Some(TranscriptIgnoreReason::AuthorityBusy)
+                } else {
+                    None
+                };
+                if let Some(reason) = ignored {
+                    self.emit_ignored(raw, reason);
                     return;
                 }
                 if brain::is_disabled(&self.models.brain) {
+                    self.emit_transcript(TranscriptEvent::Final(raw));
                     self.command(CommandOrigin::CommittedSpeech, text, None)
                         .await;
                     return;
@@ -1192,12 +1214,15 @@ impl Owner {
                     || self.job.is_some()
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
+                    self.emit_transcript(TranscriptEvent::Final(raw));
                     self.command(CommandOrigin::CommittedSpeech, text, None)
                         .await;
                 } else {
                     if self.acquire_voice_grant().is_err() {
+                        self.emit_ignored(raw, TranscriptIgnoreReason::AuthorityBusy);
                         return;
                     }
+                    self.emit_transcript(TranscriptEvent::Final(raw));
                     self.begin_turn();
                     self.context.set_objective(self.turn_id, text.clone());
                     self.command_acted = false;
@@ -1227,10 +1252,24 @@ impl Owner {
                     | "стоп"
                     | "остановись"
                     | "экстренная остановка" => {
+                        if !text.trim().is_empty() {
+                            self.emit_transcript(if matches!(speech, SpeechEvent::Partial(_)) {
+                                TranscriptEvent::Partial(text.clone())
+                            } else {
+                                TranscriptEvent::Final(text.clone())
+                            });
+                        }
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
                     "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                        if !text.trim().is_empty() {
+                            self.emit_transcript(if matches!(speech, SpeechEvent::Partial(_)) {
+                                TranscriptEvent::Partial(text.clone())
+                            } else {
+                                TranscriptEvent::Final(text.clone())
+                            });
+                        }
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1238,6 +1277,9 @@ impl Owner {
                 }
             }
             if self.status.state == Reviewing {
+                if let Some(Ok(SpeechEvent::Final(text))) = &event {
+                    self.emit_ignored(text.clone(), TranscriptIgnoreReason::Reviewing);
+                }
                 self.speech.as_mut().unwrap().check = None;
                 return;
             }
@@ -1252,6 +1294,9 @@ impl Owner {
                 let command = addressed(&self.config, &text)
                     .unwrap_or_default()
                     .to_owned();
+                if !text.trim().is_empty() {
+                    self.emit_transcript(TranscriptEvent::Partial(text.clone()));
+                }
                 self.partial(command);
                 return;
             }
@@ -1264,13 +1309,21 @@ impl Owner {
                     .is_some_and(|generation| generation != self.status.generation_id)
                 {
                     mic.check = None;
+                    self.emit_ignored(text, TranscriptIgnoreReason::StaleGeneration);
                     return;
                 }
-                let command = addressed(&self.config, &text)
-                    .unwrap_or_default()
-                    .to_owned();
+                let Some(addressed_text) = addressed(&self.config, &text) else {
+                    self.emit_ignored(text, TranscriptIgnoreReason::WakeWordNotMatched);
+                    return;
+                };
+                let command = addressed_text.to_owned();
+                if command.trim().is_empty() {
+                    self.emit_ignored(text, TranscriptIgnoreReason::EmptyCommand);
+                    return;
+                }
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     mic.check = None;
+                    self.emit_transcript(TranscriptEvent::Final(text));
                     self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
