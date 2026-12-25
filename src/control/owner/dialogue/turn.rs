@@ -691,13 +691,26 @@ impl Owner {
         match event {
             BrainEvent::FrameReceipt { .. } => unreachable!(),
             BrainEvent::InputTranscript(text) => {
-                if self.permits(&origin) && self.context.objective.is_none() {
-                    self.context.set_objective(
-                        self.turn_id,
-                        text.chars()
-                            .take(SessionMemory::MAX_CHARS)
-                            .collect::<String>(),
-                    );
+                if self.permits(&origin) {
+                    let prior_turn = self
+                        .context
+                        .objective
+                        .as_ref()
+                        .map(|objective| objective.turn_id);
+                    if prior_turn != Some(self.turn_id) {
+                        if let Some(prior_turn) = prior_turn {
+                            self.context.transition_objective(
+                                prior_turn,
+                                crate::context::ObjectiveState::Superseded,
+                            );
+                        }
+                        self.context.set_objective(
+                            self.turn_id,
+                            text.chars()
+                                .take(SessionMemory::MAX_CHARS)
+                                .collect::<String>(),
+                        );
+                    }
                     self.context.transition_objective(
                         self.turn_id,
                         crate::context::ObjectiveState::Planning,
