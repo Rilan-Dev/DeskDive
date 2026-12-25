@@ -8,8 +8,8 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 |---|---|---|
 | G06 upstream PR integration | PARTIAL | 14 of 20 scoped PRs integrated; #225 superseded by upstream commit 0bf4317; five remain pending/deferred (#10, #46, #154, #226, #228). See full matrix. |
 | G07 AlmaLinux environment | PARTIAL | cargo check --locked --all-targets passed on integration and development branches; native Mac/Windows verification remains separate. |
-| G08 regression pipeline | PARTIAL | Local all-target Clippy passed; lib 628 passed/3 ignored; control 210, CLI 81, contracts 52 passed. No CI run exists for merge commit 93adf7a. |
-| G09 custom autonomous enhancements | PENDING | The named feature branch has no autonomous implementation relative to origin/main; A01–A20 are not yet mapped to source/tests. |
+| G08 regression pipeline | PARTIAL | Local all-target Clippy passed; lib 628 passed/3 ignored; control 210, CLI 81, contracts 52 passed. Follow-up integration suites passed: config 44, host 37 (1 ignored), HUD 45, telemetry/i18n 12. No CI run exists for merge commit 93adf7a. |
+| G09 custom autonomous enhancements | PARTIAL | Active worktree at /docker/DeskDive-autonomous contains uncommitted objective lifecycle and multi-block tests. Not yet committed/accepted; recovery and objective verification remain unproven. |
 | G10 upstream synchronization | PENDING | No six-hour sync workflow verified. |
 | G11 superseded patch detection | PENDING | No automated disposition check verified. |
 | G12 custom Windows binary | PENDING | No release artifact built. |
@@ -24,8 +24,8 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 
 | Requirement set | Status | Evidence |
 |---|---|---|
-| A01–A20 | PENDING | Audit current objective/block/scheduler/execution and map every requirement to implementation/tests. |
-| V01–V10 | PARTIAL | Commit b16250e was reviewed; it only changes the opt-in RMS barge-in threshold/trace diagnostics. No repeated physical Windows acceptance. |
+| A01–A20 | PARTIAL | Lifecycle model and bounded multi-block test work is present in the active autonomous worktree; individual requirement-to-code/test mapping and recovery/verification coverage remain pending. |
+| V01–V10 | PARTIAL | Commit b16250e changes the opt-in RMS barge-in threshold/trace diagnostics. No repeated physical Windows acceptance. |
 | T01–T20 | PENDING | No real desktop acceptance evidence recorded. |
 
 ## PR #285
