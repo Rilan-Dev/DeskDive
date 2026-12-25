@@ -2,23 +2,26 @@
 
 Updated: 2026-12-25
 
-## Active PR #285 workspace
+## PR #285 merge
 
 - Branch: `integration/pr220-review`
-- Commit before merge: `52569538f1dc6e6ee3928484e99723c48a22486a`
-- `cargo check --locked --all-targets`: COMPLETE / passed after resolving locale-array and test expectation gaps.
-- `cargo fmt --all -- --check`: COMPLETE / passed after formatting.
-- Focused transcript test: PENDING / running, no result recorded yet.
-- Default and Wayland full tests: PENDING.
-- Clippy: PENDING after two prior CI lints were fixed locally.
+- Merge commit: `93adf7a58a4e6607f971e6e9ffe270dde453525b`; pushed to fork remote.
+- `cargo check --locked --all-targets`: passed.
+- `cargo clippy --locked --all-targets -- -D warnings`: passed.
+- `cargo fmt --all -- --check` and `git diff --check`: passed.
+- `cargo test --locked --lib`: 628 passed, 0 failed, 3 ignored.
+- `cargo test --locked --test control_suite --test cli_suite --test contracts_suite`: control 210 passed; CLI 81 passed; contracts 52 passed.
+- Transcript event test: passed; covers draft/final, ignored wake-word/empty/not-addressed events, headless path, and stop transcript.
+- Turkish all-catalog slot check: passed.
+
+The first full all-target test run found only a Turkish `StatusPausedError` placeholder mismatch (627 passed, 1 failed, 3 ignored). Both Unicode and ASCII Turkish strings were corrected; the library suite and changed integration suites then passed. Full all-target tests were not rerun after that localized correction.
 
 ## Prior GitHub run
 
 Run: https://github.com/Rilan-Dev/DeskDive/actions/runs/51665942133
 
-- Linux: FAILED at Clippy. Rust 1.101 reported `src/bench.rs` unnecessary lazy evaluation and `src/models/wire/turn.rs` unnecessary slice.
-- Windows: FAILED at the same two Clippy lints; tests were skipped after failure.
-- macOS: CANCELLED.
-- Formatting/installer: PASSED.
+- Linux and Windows failed at Clippy on the lazy `then` and unnecessary slice; both were corrected.
+- macOS was cancelled.
+- Formatting/installer passed.
 
-The two Clippy sites were corrected locally. This does not count as CI acceptance until a new run passes.
+No Actions run is associated with merge commit 93adf7a. Local results are not cross-platform CI acceptance.

@@ -6,9 +6,9 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 
 | Requirement | Status | Evidence / next step |
 |---|---|---|
-| G06 upstream PR integration | PARTIAL | Historical checkpoint reports 13/20 published. PR #285 merge is resolved in the local workspace, not yet committed/published. Remaining PRs require compatibility review. |
-| G07 AlmaLinux environment | PARTIAL | Rust 1.100.1 available; `cargo check --locked --all-targets` passed in the active PR #285 workspace. |
-| G08 regression pipeline | FAILED | GitHub run 51665942133 failed Linux and Windows Clippy; root lints identified and fixed locally. Rerun still required. |
+| G06 upstream PR integration | PARTIAL | PR #285 merge commit 93adf7a is pushed to fork integration/pr220-review; historical checkpoint reported 13/20 published. Finish remaining PR dispositions. |
+| G07 AlmaLinux environment | PARTIAL | cargo check --locked --all-targets passed in the PR #285 workspace. Native Mac/Windows verification is separate. |
+| G08 regression pipeline | PARTIAL | Local all-target Clippy passed; 628 library, 210 control, 81 CLI and 52 contract tests passed. No CI run exists for merge commit 93adf7a. |
 | G09 custom autonomous enhancements | PENDING | A01–A20 not yet verified. |
 | G10 upstream synchronization | PENDING | No six-hour sync workflow verified. |
 | G11 superseded patch detection | PENDING | No automated disposition check verified. |
@@ -18,16 +18,16 @@ Updated: 2026-12-25. Status uses COMPLETE / PARTIAL / FAILED / BLOCKED / PENDING
 | G15 automated PR assessment | PARTIAL | Existing review branches only; automated assessment not verified. |
 | G16 rollback | PENDING | No tested custom release rollback. |
 | G17 historical PR audit | PENDING | Not performed. |
-| G18 cross-platform compatibility | FAILED | Linux/Windows CI run failed Clippy; macOS job was cancelled. New matrix not yet run. |
+| G18 cross-platform compatibility | PARTIAL | Local Linux compile, Clippy and targeted tests pass. Windows and macOS CI/physical acceptance are not verified. |
 
 ## Agent and voice requirements
 
 | Requirement set | Status | Evidence |
 |---|---|---|
-| A01–A20 | PENDING | Existing objective, block, scheduler and execution code must be audited and mapped to tests. |
-| V01–V10 | PARTIAL | Existing `fix/windows-voice-barge-in` branch exists; no repeated physical Windows acceptance. |
+| A01–A20 | PENDING | Audit existing objective, block, scheduler and execution code; map each requirement to implementation and tests. |
+| V01–V10 | PARTIAL | Existing Windows voice commit was inspected; no repeated physical Windows acceptance. |
 | T01–T20 | PENDING | No real desktop acceptance evidence recorded. |
 
-## PR #285 work in progress
+## PR #285
 
-Transcript event API and CLI integration are in the merge; transcript events are broadcast only to subscribers, and the CLI flag is opt-in. The conflict was adapted to the current dialogue module instead of importing the older monolithic owner implementation. Compilation and focused-test status are recorded in `NEXT_ACTION.md`.
+Merge commit 93adf7a preserves both parents and is pushed to `origin/integration/pr220-review`. Transcript events remain subscriber-only and CLI echo remains opt-in. The upstream PR is closed; no CI workflow run is associated with the fork branch. Test evidence is in `REGRESSION_TEST_REPORT.md`.

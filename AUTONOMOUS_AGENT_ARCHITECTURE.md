@@ -19,7 +19,7 @@ Action-block limits are safety and provider-contract concerns. Do not simply rai
 - `src/models/brain/tools.rs`
 - `src/models/exchange/interactive.rs`
 
-Existing `feature/autonomous-task-execution` branch must be inspected before reuse. Current branch inventory shows `development/autonomous-agent` at 86b8fac and a separate remote feature branch; no A01–A20 acceptance has been recorded.
+The autonomous feature branch was compared against `development/autonomous-agent`: the diff spans about 70 files and includes thousands of removals across platform drivers, HUD, TUI and tests. Do not merge it wholesale. Isolate feature commits and review each against the current architecture first. The Windows voice commit b16250e is a small opt-in RMS-ratio/trace change in `src/models/brain/echo.rs`; it preserves the default 1.5 threshold, but still needs dedicated tests and Windows acceptance before reuse.
 
 ## Safety invariants
 
