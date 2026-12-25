@@ -1650,6 +1650,10 @@ impl Owner {
             self.begin_turn();
             reply.origin = self.proposal_origin();
         }
+        if effect(&update).requires_execution_authority() {
+            self.context
+                .transition_objective(self.turn_id, crate::context::ObjectiveState::Executing);
+        }
         if !effect(&update).requires_execution_authority() {
             self.execute(update, reply, None);
             return;

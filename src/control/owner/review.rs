@@ -162,6 +162,10 @@ impl Owner {
         self.revoke_connections(true);
         self.motion.clear();
         self.status.state = Reviewing;
+        self.context.transition_objective(
+            self.turn_id,
+            crate::context::ObjectiveState::AwaitingApproval,
+        );
         self.status.review_id = Some(review_id);
         let original_bounds = if reply.local() {
             self.client_observation.as_ref().or(self.last.as_ref())

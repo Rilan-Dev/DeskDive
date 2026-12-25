@@ -111,6 +111,110 @@ async fn standard_executes_in_order() {
     );
 }
 
+#[tokio::test]
+async fn one_provider_turn_can_continue_across_eight_action_blocks() {
+    let (io, h) = start(ExecutionMode::Standard, true).await;
+    io.simulate_text_progress.store(true, Ordering::Relaxed);
+    h.command("Enter the next eight entries in order".into())
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(2), async {
+        while io.brains.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider stream did not open");
+    let provider = io.brains.lock().unwrap().last().unwrap().1.clone();
+
+    for block in 0..8 {
+        let status = h.status().await.unwrap();
+        let mut request = envelope(&status);
+        request.command_id = format!("provider-block-{block}");
+        let input_offset = io.brain_inputs.lock().unwrap().len();
+        provider
+            .unbounded_send(BrainEvent::Update {
+                envelope: request.clone(),
+                update: Update::Block(
+                    ActionBlock::new(
+                        (0..3)
+                            .map(|step| text(&format!("entry-{}", block * 3 + step)))
+                            .collect(),
+                    )
+                    .unwrap(),
+                ),
+            })
+            .unwrap();
+
+        let result = timeout(Duration::from_secs(3), async {
+            loop {
+                let found = io.brain_inputs.lock().unwrap()[input_offset..]
+                    .iter()
+                    .find_map(|input| match input {
+                        BrainInput::ToolResult { command_id, result }
+                            if command_id == &request.command_id =>
+                        {
+                            Some(result.clone())
+                        }
+                        _ => None,
+                    });
+                if let Some(result) = found {
+                    break result;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider did not receive the completed block result");
+        assert_eq!(
+            result,
+            ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 })
+        );
+    }
+
+    {
+        let applied = io.applied.lock().unwrap();
+        assert_eq!(applied.len(), 24, "each provider block dispatches once");
+        for (index, (_, primitive)) in applied.iter().enumerate() {
+            assert!(
+                matches!(primitive, Primitive::Text(value) if value == &format!("entry-{index}"))
+            );
+        }
+    }
+    assert_eq!(
+        io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|input| matches!(input, BrainInput::Text(text) if text == "Enter the next eight entries in order"))
+            .count(),
+        1,
+        "the mock provider must continue from tool results, not a second user prompt"
+    );
+    h.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn sequential_blocks_preserve_order_across_twenty_four_actions() {
+    let (io, h) = start(ExecutionMode::Standard, true).await;
+    io.simulate_text_progress.store(true, Ordering::Relaxed);
+    for block in 0..8 {
+        let steps = (0..3)
+            .map(|step| text(&format!("step-{}", block * 3 + step)))
+            .collect();
+        assert_eq!(
+            submit(&h, steps).await,
+            ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 })
+        );
+    }
+    let applied = io.applied.lock().unwrap();
+    assert_eq!(applied.len(), 24);
+    for (index, (_, primitive)) in applied.iter().enumerate() {
+        assert!(matches!(primitive, Primitive::Text(value) if value == &format!("step-{index}")));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn popup_during_block_preserves_prior_and_partial_dispatch_receipts() {
     for between_presses in [false, true] {

@@ -7,9 +7,36 @@ use crate::{
     models::brain::history::{AnchorKind, PinnedAnchors, SessionMemory},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectiveState {
+    Accepted,
+    Planning,
+    Executing,
+    Verifying,
+    Recovering,
+    Suspended,
+    AwaitingClarification,
+    AwaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+    Superseded,
+}
+
+impl ObjectiveState {
+    fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Superseded
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Objective {
     pub turn_id: u64,
     pub text: String,
+    pub state: ObjectiveState,
 }
 
 pub struct PinnedAnchor {
@@ -80,8 +107,31 @@ impl SessionContext {
         self.objective = Some(Objective {
             turn_id,
             text: text.into(),
+            state: ObjectiveState::Accepted,
         });
         self.context_revision += 1;
+    }
+
+    /// Move only the objective owned by this turn. Terminal objectives cannot
+    /// be revived by late provider events or stale execution completions.
+    pub fn transition_objective(&mut self, turn_id: u64, state: ObjectiveState) -> bool {
+        let Some(objective) = self.objective.as_mut() else {
+            return false;
+        };
+        if objective.turn_id != turn_id
+            || objective.state.terminal()
+            || state == ObjectiveState::Completed
+        {
+            // A provider/command transition is not independent objective
+            // verification. Completion needs a dedicated evidence contract.
+            return false;
+        }
+        if objective.state == state {
+            return true;
+        }
+        objective.state = state;
+        self.context_revision += 1;
+        true
     }
 
     /// Settlement or cancellation of a superseded turn cannot retire its successor.
@@ -254,6 +304,67 @@ mod tests {
             proposal_id,
             step_index: 0,
         }
+    }
+
+    #[test]
+    fn objective_lifecycle_is_turn_scoped_and_terminal_state_cannot_be_reopened() {
+        let mut context = SessionContext::default();
+        context.set_objective(7, "finish the document");
+        assert_eq!(
+            context.objective.as_ref().unwrap().state,
+            ObjectiveState::Accepted
+        );
+        assert!(context.transition_objective(7, ObjectiveState::Planning));
+        assert!(context.transition_objective(7, ObjectiveState::Executing));
+        assert!(!context.transition_objective(6, ObjectiveState::Completed));
+        assert!(context.transition_objective(7, ObjectiveState::Recovering));
+        assert!(!context.transition_objective(7, ObjectiveState::Completed));
+        assert!(context.transition_objective(7, ObjectiveState::Verifying));
+        assert_eq!(
+            context.objective.as_ref().unwrap().state,
+            ObjectiveState::Verifying,
+            "only objective-level evidence may complete the objective"
+        );
+        assert_eq!(
+            context.objective.as_ref().unwrap().text,
+            "finish the document"
+        );
+    }
+
+    #[test]
+    fn explicit_objective_cancellation_is_terminal_for_automatic_resumption() {
+        let mut context = SessionContext::default();
+        context.set_objective(11, "send the report");
+        assert!(context.transition_objective(11, ObjectiveState::Executing));
+        assert!(context.transition_objective(11, ObjectiveState::Cancelled));
+        assert!(!context.transition_objective(11, ObjectiveState::Planning));
+        assert_eq!(
+            context.objective.as_ref().unwrap().state,
+            ObjectiveState::Cancelled
+        );
+    }
+
+    #[test]
+    fn interrupted_objective_survives_recovery_until_replaced_by_a_new_turn() {
+        let mut context = SessionContext::default();
+        context.set_objective(7, "finish the document");
+        assert!(context.transition_objective(7, ObjectiveState::Planning));
+        assert!(context.transition_objective(7, ObjectiveState::Executing));
+        assert!(context.transition_objective(7, ObjectiveState::Suspended));
+        assert_eq!(
+            context.objective.as_ref().unwrap().text,
+            "finish the document"
+        );
+        assert!(context.transition_objective(7, ObjectiveState::Recovering));
+        assert!(context.transition_objective(7, ObjectiveState::Executing));
+
+        context.set_objective(8, "correct the heading");
+        assert!(!context.transition_objective(7, ObjectiveState::Executing));
+        assert_eq!(context.objective.as_ref().unwrap().turn_id, 8);
+        assert_eq!(
+            context.objective.as_ref().unwrap().state,
+            ObjectiveState::Accepted
+        );
     }
 
     #[test]

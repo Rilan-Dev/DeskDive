@@ -77,6 +77,7 @@ pub struct Harness {
     /// Explicit samples run first. Subsequent captures use the live controls below.
     pub observations: Mutex<VecDeque<Observation>>,
     pub pixel: AtomicU8,
+    pub simulate_text_progress: AtomicBool,
     pub window: AtomicU64,
     pub entry: Option<TextEntryEvidence>,
     pub fail_capture: AtomicBool,
@@ -261,6 +262,11 @@ impl DesktopBackend for Harness {
                 return Err(DesktopError::Cancelled);
             }
             self.log("apply");
+            if self.simulate_text_progress.load(Ordering::Relaxed)
+                && matches!(&primitive, Primitive::Text(_))
+            {
+                self.pixel.fetch_xor(235, Ordering::Relaxed);
+            }
             self.applied
                 .lock()
                 .unwrap()

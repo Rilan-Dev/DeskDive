@@ -624,13 +624,23 @@ mod tests {
             owner.context.set_objective(owner.turn_id, "late request");
             owner.turn.as_mut().unwrap().answer = "late reply".into();
             owner.finish_command();
+            let committed_once = owner.context.conversation.summary();
+            owner.finish_command(); // Duplicate provider completion is idempotent.
+            assert_eq!(owner.context.conversation.summary(), committed_once);
             owner.context.finish_flush("replacement");
             owner.context.finish_flush("duplicate");
             assert_eq!(
                 owner.context.conversation.summary(),
                 "replacement\nuser: late request — assistant: late reply"
             );
-            assert!(owner.context.objective.is_none());
+            assert_eq!(
+                owner.context.objective.as_ref().unwrap().text,
+                "late request"
+            );
+            assert_eq!(
+                owner.context.objective.as_ref().unwrap().state,
+                crate::context::ObjectiveState::Verifying
+            );
             assert_eq!(owner.context.memory.as_ref().unwrap().text, "durable");
             owner.context.reset();
             let events = reader.read_after(0);

@@ -745,7 +745,7 @@ fn wire_worker() {
         log(&dir, "helper_entered", 0, None);
         match case.as_str() {
             "pass" | "require_review" | "deny" => {
-                writeln!(io::stderr(), "{{\"verdict\":\"{case}\"}}").unwrap();
+                eprintln!("{{\"verdict\":\"{case}\"}}");
                 io::stderr().flush().unwrap();
             }
             "hang" => std::thread::park(),

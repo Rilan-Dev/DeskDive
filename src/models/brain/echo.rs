@@ -91,7 +91,13 @@ impl EchoGate {
         let ratio = barge_in_ratio();
         let accepted = microphone > speaker * ratio * ratio;
         if std::env::var_os("DESKDIVE_BARGE_IN_DIAGNOSTICS").is_some() {
-            tracing::trace!(microphone_rms = microphone.sqrt(), speaker_rms = speaker.sqrt(), ratio, accepted, "barge-in gate");
+            tracing::trace!(
+                microphone_rms = microphone.sqrt(),
+                speaker_rms = speaker.sqrt(),
+                ratio,
+                accepted,
+                "barge-in gate"
+            );
         }
         if accepted {
             self.voice_until = Some(now + VOICE_HOLD);

@@ -219,6 +219,8 @@ impl Owner {
         // objective is shared with live exchanges and later conversation.
         if !matches!(instant, Some(Update::Ready(Action::Text(_)))) {
             self.context.set_objective(self.turn_id, text.clone());
+            self.context
+                .transition_objective(self.turn_id, crate::context::ObjectiveState::Planning);
         }
         self.command_origin = Some(origin);
         self.command_acted = false;
@@ -695,6 +697,10 @@ impl Owner {
                         text.chars()
                             .take(SessionMemory::MAX_CHARS)
                             .collect::<String>(),
+                    );
+                    self.context.transition_objective(
+                        self.turn_id,
+                        crate::context::ObjectiveState::Planning,
                     );
                 }
             }
@@ -1231,6 +1237,13 @@ impl Owner {
                         return;
                     }
                     "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                        // A user-issued cancellation is terminal for this
+                        // objective. Provider interruption and takeover remain
+                        // recoverable and do not pass through this branch.
+                        self.context.transition_objective(
+                            self.turn_id,
+                            crate::context::ObjectiveState::Cancelled,
+                        );
                         let _ = self.interrupt(Paused).await;
                         return;
                     }

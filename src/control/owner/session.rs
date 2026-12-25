@@ -781,14 +781,31 @@ impl Owner {
                     .context
                     .objective
                     .as_ref()
-                    .map(|o| o.text.clone())
+                    .filter(|objective| objective.turn_id == self.turn_id)
+                    .map(|objective| objective.text.clone())
                     .unwrap_or_default();
                 self.context.commit_turn(self.turn_id, &user, &t.answer);
                 if self.report.outcome.is_success() && !blocked(self.status.state) {
                     self.speak_final(&t.answer);
                 }
             }
-            self.context.retire_objective(self.turn_id);
+            // A provider turn or individual command can finish without
+            // proving that the user's whole objective is complete. Keep the
+            // objective pending verification; only an explicit objective-level
+            // verifier may transition it to Completed. Generic cancellation
+            // and stop can also represent interruption/takeover, so suspend.
+            let objective_state = match self.report.outcome {
+                CommandOutcome::Completed => crate::context::ObjectiveState::Verifying,
+                CommandOutcome::Planned => crate::context::ObjectiveState::Suspended,
+                CommandOutcome::AppliedUnverified | CommandOutcome::Failed => {
+                    crate::context::ObjectiveState::Recovering
+                }
+                CommandOutcome::Cancelled | CommandOutcome::Stopped => {
+                    crate::context::ObjectiveState::Suspended
+                }
+            };
+            self.context
+                .transition_objective(self.turn_id, objective_state);
             self.emit(SessionFact::TurnClosed {
                 origin: t.origin.clone(),
                 outcome: self.report.outcome,
