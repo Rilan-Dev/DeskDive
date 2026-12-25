@@ -7,7 +7,7 @@ Updated: 2026-12-25
 PR #285 source changes are merged into the fork integration branch and locally into development.
 
 - Integration merge: `93adf7a58a4e6607f971e6e9ffe270dde453525b`, pushed to `origin/integration/pr220-review`.
-- Development merge: `c35d58c`; documentation correction/audit commit: `9cdaed8`.
+- Development merge: `c35d58c`; documentation correction/audit commits: `9cdaed8`, `5a2bbff`.
 - Both PR #285 merge parents are preserved. Upstream PR #285 is closed; no CI run was created for the fork commit.
 - Current upstream main was refreshed to `e2d5cd4`.
 
