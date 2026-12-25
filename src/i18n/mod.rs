@@ -17,10 +17,11 @@ pub enum Locale {
     PtBr,
     Ru,
     De,
+    Tr,
 }
 
 impl Locale {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::En,
         Self::ZhCn,
         Self::Ja,
@@ -29,6 +30,7 @@ impl Locale {
         Self::PtBr,
         Self::Ru,
         Self::De,
+        Self::Tr,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -41,6 +43,7 @@ impl Locale {
             Self::PtBr => "pt-BR",
             Self::Ru => "ru",
             Self::De => "de",
+            Self::Tr => "tr",
         }
     }
 
@@ -54,6 +57,7 @@ impl Locale {
             Self::PtBr => "Português (BR)",
             Self::Ru => "Русский",
             Self::De => "Deutsch",
+            Self::Tr => "Türkçe",
         }
     }
 
@@ -67,6 +71,7 @@ impl Locale {
             Self::PtBr => "Portuguese (BR)",
             Self::Ru => "Russian",
             Self::De => "German",
+            Self::Tr => "Turkish",
         }
     }
 
@@ -81,6 +86,7 @@ impl Locale {
             "pt" => Some(Self::PtBr),
             "ru" => Some(Self::Ru),
             "de" => Some(Self::De),
+            "tr" => Some(Self::Tr),
             _ => None,
         }
     }
@@ -644,7 +650,7 @@ mod tests {
 
     #[test]
     fn all_446_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(Locale::ALL.len(), 8);
+        assert_eq!(Locale::ALL.len(), 9);
         assert_eq!(MsgKey::ALL.len(), 446);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));

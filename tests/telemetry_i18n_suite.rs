@@ -24,6 +24,7 @@ fn os_tags_and_catalog_cover_all_locales() {
         ("pt_BR", Locale::PtBr, "Pronto"),
         ("ru_RU", Locale::Ru, "Готово"),
         ("de_DE", Locale::De, "Bereit"),
+        ("tr_TR", Locale::Tr, "Hazır"),
     ] {
         let catalog = I18nCatalog::from_tag(tag);
         assert_eq!(catalog.locale, locale);
@@ -122,7 +123,7 @@ kind='whisper'
 
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("# hint"));
-    for tag in ["de", "en", "xx-Future"] {
+    for tag in ["tr", "de", "en", "xx-Future"] {
         let reply = json!({"status": {
             "session": {"state":"paused", "session_id":"test", "generation_id":1,
                         "scene_revision":0, "next_seq":1},
@@ -133,12 +134,16 @@ kind='whisper'
         app.receive(&IpcRequest::StatusCurrent, Ok(response));
         assert_eq!(
             app.settings.locale,
-            if tag == "de" { Locale::De } else { Locale::En }
+            match tag {
+                "tr" => Locale::Tr,
+                "de" => Locale::De,
+                _ => Locale::En,
+            }
         );
         assert_eq!(app.status.as_ref().unwrap().session.pause_cause, None);
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     }
-    assert_eq!(open().settings.locale, Locale::De);
+    assert_eq!(open().settings.locale, Locale::Tr);
 }
 
 #[test]
@@ -215,6 +220,7 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
             Locale::PtBr,
             Locale::Ru,
             Locale::De,
+            Locale::Tr,
         ] {
             let label = I18nCatalog::new(locale).text(MsgKey::ModeGuide);
             assert!(
@@ -554,4 +560,101 @@ fn ollama_modality_only_totals_and_real_savings_survive_ledger_round_trip() {
         ),
         (21, 5, 840, 2)
     );
+}
+
+#[test]
+fn turkish_locale_tag_ipc_catalog_and_layout_support() {
+    use cosmic_text::{FontSystem, fontdb};
+    use deskdive::{
+        daemon::{IpcResponse, RuntimeSettingsPatch},
+        i18n::{measure_button_size, measure_width, wrap_text},
+    };
+    use unicode_width::UnicodeWidthStr;
+
+    let tr = Locale::from_tag("tr").expect("Turkish locale tag 'tr' must be supported");
+    assert_eq!(tr.tag(), "tr");
+    assert_eq!(tr.native_name(), "Türkçe");
+    assert_eq!(tr.ascii_name(), "Turkish");
+    assert!(Locale::ALL.contains(&tr));
+    assert_eq!(Locale::ALL.len(), 9);
+
+    for tag in ["tr", "TR", "tr-TR", "tr_TR", "tr_TR.UTF-8"] {
+        assert_eq!(Locale::from_tag(tag), Some(tr), "{tag}");
+        assert_eq!(I18nCatalog::from_tag(tag).locale, tr, "{tag}");
+        assert_eq!(
+            serde_json::from_value::<Locale>(tag.into()).unwrap(),
+            tr,
+            "{tag}"
+        );
+    }
+    assert_eq!(serde_json::to_value(tr).unwrap(), "tr");
+
+    // IPC settings patch accepts exact wire tag "tr" and rejects regional variant "tr-TR".
+    let accept_bytes = rmp_serde::to_vec_named(&json!({"locale": "tr"})).unwrap();
+    let patch: RuntimeSettingsPatch = rmp_serde::from_slice(&accept_bytes).unwrap();
+    assert_eq!(patch.locale, Some(tr));
+    let reject_bytes = rmp_serde::to_vec_named(&json!({"locale": "tr-TR"})).unwrap();
+    assert!(rmp_serde::from_slice::<RuntimeSettingsPatch>(&reject_bytes).is_err());
+
+    // IPC status snapshot preserves "tr".
+    let reply = json!({"status": {
+        "session": {"state": "ready", "session_id": "tr-test", "generation_id": 1,
+                    "scene_revision": 0, "next_seq": 1},
+        "settings": {"locale": "tr", "revision": 3}
+    }});
+    let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+    let IpcResponse::Status(status) = rmp_serde::from_slice(&bytes).unwrap() else {
+        panic!("expected status");
+    };
+    assert_eq!(status.settings.locale, tr);
+
+    let catalog = I18nCatalog::new(tr);
+    assert_eq!(catalog.text(MsgKey::Ready), "Hazır");
+    assert_eq!(catalog.ascii_text(MsgKey::Ready), "Hazir");
+    assert_eq!(catalog.text(MsgKey::Confirm), "Onayla");
+    assert_eq!(catalog.text(MsgKey::BtnConfirm), "Onayla");
+    assert_eq!(catalog.text(MsgKey::Cancel), "İptal");
+    assert_eq!(catalog.ascii_text(MsgKey::Cancel), "Iptal");
+    assert_eq!(catalog.text(MsgKey::BtnStop), "Durdur");
+    assert!(catalog.format_auto_cancel(17).contains("17"));
+
+    for &key in MsgKey::ALL {
+        let en = I18nCatalog::new(Locale::En).text(key);
+        let u = catalog.text(key);
+        let a = catalog.ascii_text(key);
+        assert!(!u.trim().is_empty(), "{key:?} empty");
+        assert!(!a.trim().is_empty(), "{key:?} ascii empty");
+        assert!(!u.contains(['`', '—', '!', '！']), "{key:?}: {u:?}");
+        assert!(!a.contains(['`', '—', '!', '！']), "{key:?} ascii: {a:?}");
+        assert!(
+            a.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+            "{key:?} non-ASCII byte in {a:?}"
+        );
+        assert_eq!(u.matches('{').count(), en.matches('{').count(), "{key:?}");
+        assert_eq!(u.matches('}').count(), en.matches('}').count(), "{key:?}");
+        assert_eq!(a.matches('{').count(), en.matches('{').count(), "{key:?}");
+        assert_eq!(a.matches('}').count(), en.matches('}').count(), "{key:?}");
+    }
+
+    for key in [
+        MsgKey::TabLiveCompact,
+        MsgKey::TabModelsCompact,
+        MsgKey::TabActivityCompact,
+        MsgKey::TabSystemCompact,
+    ] {
+        assert!(catalog.text(key).width() <= 10, "{key:?}");
+        assert!(catalog.ascii_text(key).width() <= 10, "{key:?}");
+    }
+
+    let mut fonts = FontSystem::new_with_locale_and_db("en".into(), fontdb::Database::new());
+    let prompt = catalog.text(MsgKey::ErrDrift);
+    let width = measure_width(&mut fonts, prompt, 16.);
+    assert!(width > measure_width(&mut fonts, "Allow", 16.) * 2.);
+    assert_eq!(
+        measure_button_size(&mut fonts, prompt, 16., 8., 40., 30.),
+        (width + 16., 30.)
+    );
+    let (lines, height) = wrap_text(&mut fonts, prompt, 16., width / 2.);
+    assert!(lines.len() > 1 && height >= 32.);
+    assert_eq!(lines.concat(), prompt);
 }
