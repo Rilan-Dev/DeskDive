@@ -1717,7 +1717,7 @@ async fn apply_proposal_to_owner(
                         observation: o,
                         target_invalidated: false,
                     });
-                    record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives);
+                    record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives)?;
                     owner.timeline.latest_observation.clone()
                 }
                 CaptureOutcome::Failed { reason } => {
@@ -1957,7 +1957,7 @@ async fn settle_owner_commands(
     mut latest_obs: Option<Observation>,
     effects_out: &mut Vec<SettledEffectReport>,
 ) -> Result<ToolResult, String> {
-    record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives);
+    record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives)?;
     let mut effect_id_opt: Option<LogicalEffectId> = None;
     let mut pending_hold: Option<(LogicalEffectId, u64)> = None;
     let mut ok = true;
@@ -2225,14 +2225,14 @@ async fn settle_owner_commands(
                                 reason: reason.clone(),
                             },
                         });
-                        record_owner_timeline_cmds(&settled_cmds, memory, clock, owner, objectives);
+                        record_owner_timeline_cmds(&settled_cmds, memory, clock, owner, objectives)?;
                         let t_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
                             mono_us: ev.mono_us,
                             source: ev.source,
                         });
-                        record_owner_timeline_cmds(&t_cmds, memory, clock, owner, objectives);
+                        record_owner_timeline_cmds(&t_cmds, memory, clock, owner, objectives)?;
                         let r_cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                        record_owner_timeline_cmds(&r_cmds, memory, clock, owner, objectives);
+                        record_owner_timeline_cmds(&r_cmds, memory, clock, owner, objectives)?;
                         takeover_latency_ms =
                             Some(u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX));
                         *takeover_event = Some(ev);
@@ -2357,7 +2357,7 @@ async fn settle_owner_commands(
                         observation: obs,
                         target_invalidated: false,
                     });
-                    record_owner_timeline_cmds(&obs_cmds, memory, clock, owner, objectives);
+                    record_owner_timeline_cmds(&obs_cmds, memory, clock, owner, objectives)?;
                     latest_obs = owner.timeline.latest_observation.clone();
                 }
             }
@@ -2644,7 +2644,7 @@ async fn execute_duplex_session(
                         duplex_cancel.cancel();
 
                         let cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                        record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives);
+                        record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives)?;
                         break;
                     }
                     takeover_res = takeover_rx.recv(), if !is_fixture_mode => {
@@ -2671,9 +2671,9 @@ async fn execute_duplex_session(
                                 mono_us: ev.mono_us,
                                 source: ev.source,
                             });
-                            record_owner_timeline_cmds(&cmds1, memory, clock, owner, objectives);
+                            record_owner_timeline_cmds(&cmds1, memory, clock, owner, objectives)?;
                             let cmds2 = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                            record_owner_timeline_cmds(&cmds2, memory, clock, owner, objectives);
+                            record_owner_timeline_cmds(&cmds2, memory, clock, owner, objectives)?;
 
                             let lat_ms = u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX);
                             emit_effect(&EffectEvent {
@@ -2717,7 +2717,7 @@ async fn execute_duplex_session(
                                             interrupted: true,
                                             aligned_text: None,
                                         }));
-                                        record_owner_timeline_cmds(&pb_cmds, memory, clock, owner, objectives);
+                                        record_owner_timeline_cmds(&pb_cmds, memory, clock, owner, objectives)?;
                                         emit_model_activity(&ModelActivityEvent {
                                             role: "duplex",
                                             audio_in_to_audio_out_ms: None,
@@ -2735,14 +2735,14 @@ async fn execute_duplex_session(
                                         text: None,
                                         mono_us: chunk.mono_us,
                                     });
-                                    record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives);
+                                    record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
                                 } else if chunk.origin == AudioOrigin::World {
                                     let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
                                         origin: AudioOrigin::World,
                                         text: None,
                                         mono_us: chunk.mono_us,
                                     });
-                                    record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives);
+                                    record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
                                 }
 
                                 if chunk.origin == AudioOrigin::Operator || duplex_caps.separate_world_audio {
@@ -2819,7 +2819,7 @@ async fn execute_duplex_session(
                                         break;
                                     }
                                     let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
-                                    record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives);
+                                    record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives)?;
                                     let _ = feed_tx
                                         .send(DuplexFeedItem::SemanticDiff {
                                             app_id: None,
@@ -2833,7 +2833,7 @@ async fn execute_duplex_session(
                                 }
                                 Err(err_msg) => {
                                     let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
-                                    record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives);
+                                    record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives)?;
                                     let _ = feed_tx
                                         .send(DuplexFeedItem::SemanticDiff {
                                             app_id: None,
@@ -2887,7 +2887,7 @@ async fn execute_duplex_session(
                                     text: Some(text.clone()),
                                     mono_us,
                                 });
-                                record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives);
+                                record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
                                 if is_final {
                                     let norm = text.trim().to_ascii_lowercase();
                                     if norm == "stop" || norm == "\u{505c}\u{6b62}" {
@@ -2896,7 +2896,7 @@ async fn execute_duplex_session(
                                             origin,
                                             mono_us,
                                         });
-                                        record_owner_timeline_cmds(&stop_cmds, memory, clock, owner, objectives);
+                                        record_owner_timeline_cmds(&stop_cmds, memory, clock, owner, objectives)?;
                                         if origin.has_command_authority() {
                                             objectives.cancel_current();
                                             if let Some(ctrl) = &audio_ctrl {
@@ -2944,7 +2944,7 @@ async fn execute_duplex_session(
                                     let task_id = next_brain_task_id;
                                     next_brain_task_id += 1;
                                     let del_cmds = owner.handle(OwnerEvent::DelegateToBrain { task_id });
-                                    record_owner_timeline_cmds(&del_cmds, memory, clock, owner, objectives);
+                                    record_owner_timeline_cmds(&del_cmds, memory, clock, owner, objectives)?;
 
                                     let obs_ref = owner
                                         .timeline
@@ -3095,7 +3095,7 @@ async fn execute_duplex_session(
                                     turn_id: turns_executed as u64,
                                     pure_reply: !turn_had_tool_call,
                                 });
-                                record_owner_timeline_cmds(&ans_cmds, memory, clock, owner, objectives);
+                                record_owner_timeline_cmds(&ans_cmds, memory, clock, owner, objectives)?;
                                 if let Some(nudge) = objectives.continuation_nudge() {
                                     let _ = feed_tx
                                         .send(DuplexFeedItem::SemanticDiff {
@@ -3199,7 +3199,7 @@ async fn execute_duplex_session(
                                     observation: obs.clone(),
                                     target_invalidated: false,
                                 });
-                                record_owner_timeline_cmds(&obs_cmds, memory, clock, owner, objectives);
+                                record_owner_timeline_cmds(&obs_cmds, memory, clock, owner, objectives)?;
                                 let delivered = owner.timeline.latest_observation.clone().unwrap_or(obs);
                                 let _ = feed_tx.send(DuplexFeedItem::Observation(delivered)).await;
                             }
