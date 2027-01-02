@@ -190,7 +190,7 @@ impl ObjectiveStore {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         let temporary = directory.join(format!(".session.{}-{}.tmp", std::process::id(), now_ns));
-        let result = write_private_file(&temporary, &bytes).and_then(|mut file| {
+        let result = write_private_file(&temporary, &bytes).and_then(|file| {
             file.sync_all()?;
             Ok(file)
         });

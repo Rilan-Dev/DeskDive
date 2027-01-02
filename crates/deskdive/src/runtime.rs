@@ -394,13 +394,13 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
 
     let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
     let (raw_cfg, source_path) = load_config(cli.config.as_deref()).map_err(|e| format!("{e}"))?;
-    let secrets = SecretResolver::new();
-    let resolved = resolve_config(&raw_cfg, source_path, &secrets).map_err(|e| format!("{e}"))?;
     let config_dir = source_path
         .as_deref()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .or_else(|| default_config_path().parent().map(Path::to_path_buf));
+    let secrets = SecretResolver::new();
+    let resolved = resolve_config(&raw_cfg, source_path, &secrets).map_err(|e| format!("{e}"))?;
     let mut objectives = ObjectiveRuntime::from_config(&raw_cfg.objectives, config_dir.as_deref());
     let recovery_note = objectives.recovery_note();
     let explicit_task = task_args.task.is_some() || task_args.prompt.is_some();
