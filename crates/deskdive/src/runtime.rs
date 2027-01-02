@@ -824,6 +824,7 @@ struct ObjectiveRuntime {
     store: Option<ObjectiveStore>,
     auto_resume: AutoResumePolicy,
     max_continuations: u32,
+    continue_autonomously: bool,
     continuations_used: u32,
     claimed_complete: bool,
     active_source: ProposalSource,
@@ -847,6 +848,7 @@ impl ObjectiveRuntime {
             store,
             auto_resume: cfg.auto_resume,
             max_continuations: cfg.max_continuations,
+            continue_autonomously: cfg.continue_autonomously,
             continuations_used: 0,
             claimed_complete: false,
             active_source: ProposalSource::Cli,
@@ -1039,6 +1041,9 @@ impl ObjectiveRuntime {
     /// drive another step (terminal, claimed, awaiting someone, or capped).
     fn continuation_nudge(&mut self) -> Option<String> {
         let state = self.tracker.objective()?.state;
+        if !self.continue_autonomously {
+            return None;
+        }
         if state.terminal()
             || state == ObjectiveState::AwaitingApproval
             || state == ObjectiveState::AwaitingClarification

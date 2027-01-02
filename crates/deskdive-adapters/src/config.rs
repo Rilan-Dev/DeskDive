@@ -188,6 +188,10 @@ pub struct ObjectivesConfig {
     /// Autonomous continuation messages per objective.
     #[serde(default = "default_objective_max_continuations")]
     pub max_continuations: u32,
+    /// Continue an open objective automatically instead of waiting for the
+    /// operator. Off by default: the model ends its turn after replying.
+    #[serde(default = "default_objective_continue")]
+    pub continue_autonomously: bool,
 }
 
 impl Default for ObjectivesConfig {
@@ -197,6 +201,7 @@ impl Default for ObjectivesConfig {
             auto_resume: AutoResumePolicy::default(),
             max_consecutive_failures: default_objective_max_failures(),
             max_continuations: default_objective_max_continuations(),
+            continue_autonomously: default_objective_continue(),
         }
     }
 }
@@ -211,6 +216,10 @@ fn default_objective_max_failures() -> u32 {
 
 fn default_objective_max_continuations() -> u32 {
     50
+}
+
+fn default_objective_continue() -> bool {
+    false
 }
 
 /// `[boundaries]` explicit user boundary table (defaults to empty).
