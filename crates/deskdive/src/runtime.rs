@@ -1485,7 +1485,7 @@ async fn execute_http_session(
                                 clock,
                                 owner,
                                 objectives,
-                            );
+                            )?;
                         }
                         Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
                         _ => break,
@@ -1679,14 +1679,14 @@ async fn apply_proposal_to_owner(
                 objective_report,
                 latest_obs.as_ref().or(owner.timeline.latest_observation()),
             );
-            return Ok(ToolResult {
+            Ok(ToolResult {
                 call_id,
                 effect_id: None,
                 ok,
                 summary,
                 disposition: None,
                 observation: None,
-            });
+            })
         }
         DecodedPayload::Observe(query) => {
             if is_fixture_mode {
