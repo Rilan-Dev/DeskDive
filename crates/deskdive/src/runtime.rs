@@ -2852,6 +2852,7 @@ async fn execute_duplex_session(
                                         });
                                         record_owner_timeline_cmds(&stop_cmds, memory, clock, owner, objectives);
                                         if origin.has_command_authority() {
+                                            objectives.cancel_current();
                                             if let Some(ctrl) = &audio_ctrl {
                                                 ctrl.halt_playback();
                                             }
@@ -2861,6 +2862,12 @@ async fn execute_duplex_session(
                                         }
                                     } else if origin == AudioOrigin::Reply {
                                         final_speech.push_str(&text);
+                                    } else if origin == AudioOrigin::Operator {
+                                        objectives.handle_operator_transcript(
+                                            &text,
+                                            owner.basis.epoch,
+                                            owner.timeline.latest_observation(),
+                                        );
                                     }
                                 }
                             }
@@ -3043,6 +3050,15 @@ async fn execute_duplex_session(
                                     pure_reply: !turn_had_tool_call,
                                 });
                                 record_owner_timeline_cmds(&ans_cmds, memory, clock, owner, objectives);
+                                if let Some(nudge) = objectives.continuation_nudge() {
+                                    let _ = feed_tx
+                                        .send(DuplexFeedItem::SemanticDiff {
+                                            app_id: None,
+                                            summary: nudge,
+                                            mono_us: clock.now_us(),
+                                        })
+                                        .await;
+                                }
                                 let pos_src = audio_ctrl
                                     .as_ref()
                                     .map_or(PositionSource::Unknown, |c| c.playback_cursor().position_source);
