@@ -399,6 +399,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
     let config_dir = source_path
         .as_deref()
         .and_then(Path::parent)
+        .map(Path::to_path_buf)
         .or_else(|| default_config_path().parent().map(Path::to_path_buf));
     let mut objectives = ObjectiveRuntime::from_config(&raw_cfg.objectives, config_dir.as_deref());
     let recovery_note = objectives.recovery_note();
@@ -986,7 +987,7 @@ impl ObjectiveRuntime {
             }
             ObjectiveReportStatus::Complete => {
                 self.claimed_complete = true;
-                let turn = objective.turn_id;
+                let turn = turn_id;
                 let Some(observation) = latest_observation else {
                     self.claimed_complete = false;
                     return (
