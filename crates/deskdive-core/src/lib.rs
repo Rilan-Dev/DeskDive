@@ -31,8 +31,8 @@ pub use memory_types::{
 pub use objective::{
     ActionReceipt, CheckpointError, DEFAULT_MAX_CONSECUTIVE_FAILURES, MAX_OBJECTIVE_CHARS,
     MAX_RECEIPT_CHARS, MAX_RECEIPTS, OBJECTIVE_SCHEMA_VERSION, Objective, ObjectiveCheckpoint,
-    ObjectiveCompletionEvidence, ObjectiveId, ObjectiveState, ObjectiveTracker,
-    VerificationFailure, VerificationSource,
+    ObjectiveCompletionEvidence, ObjectiveId, ObjectiveReport, ObjectiveReportStatus,
+    ObjectiveState, ObjectiveTracker, VerificationFailure, VerificationSource,
 };
 pub use owner::{
     AuxiliaryHealth, CaptureBarrier, EffectStage, InputGate, Owner, OwnerCommand, OwnerEvent,

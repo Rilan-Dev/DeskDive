@@ -2366,6 +2366,11 @@ fn decoded_proposal_to_json(prop: &crate::tool_codec::DecodedProposal) -> Option
         crate::tool_codec::DecodedPayload::Semantic(s) => {
             json!({ "update": { "semantic_action": s } })
         }
+        crate::tool_codec::DecodedPayload::Objective(report) => json!({
+            "status": format!("{:?}", report.status),
+            "evidence": report.evidence,
+            "irreversible": report.irreversible,
+        }),
         crate::tool_codec::DecodedPayload::Observe(q) => json!({
             "monitor_id": q.monitor_id,
             "include_image": q.include_image,

@@ -159,6 +159,60 @@ fn default_model_timeout_secs() -> u64 {
     60
 }
 
+/// `[objectives].auto_resume` policy for interrupted objectives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoResumePolicy {
+    /// Tell the operator and ask before continuing.
+    #[default]
+    Ask,
+    /// Continue automatically after reconciling with a fresh observation.
+    Always,
+    /// Never restore an interrupted objective.
+    Never,
+}
+
+/// `[objectives]` autonomous objective lifecycle settings.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectivesConfig {
+    /// Persist objective checkpoints across restarts.
+    #[serde(default = "default_objective_persist")]
+    pub persist: bool,
+    /// How an interrupted objective is surfaced after a restart.
+    #[serde(default)]
+    pub auto_resume: AutoResumePolicy,
+    /// Consecutive failed effects before an objective fails outright.
+    #[serde(default = "default_objective_max_failures")]
+    pub max_consecutive_failures: u32,
+    /// Autonomous continuation messages per objective.
+    #[serde(default = "default_objective_max_continuations")]
+    pub max_continuations: u32,
+}
+
+impl Default for ObjectivesConfig {
+    fn default() -> Self {
+        Self {
+            persist: default_objective_persist(),
+            auto_resume: AutoResumePolicy::default(),
+            max_consecutive_failures: default_objective_max_failures(),
+            max_continuations: default_objective_max_continuations(),
+        }
+    }
+}
+
+fn default_objective_persist() -> bool {
+    true
+}
+
+fn default_objective_max_failures() -> u32 {
+    3
+}
+
+fn default_objective_max_continuations() -> u32 {
+    50
+}
+
 /// `[boundaries]` explicit user boundary table (defaults to empty).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,6 +269,8 @@ pub struct DeskdiveConfig {
     pub routing: RoutingConfig,
     #[serde(default)]
     pub control: ControlConfig,
+    #[serde(default)]
+    pub objectives: ObjectivesConfig,
     #[serde(default)]
     pub boundaries: BoundariesConfig,
     #[serde(default)]

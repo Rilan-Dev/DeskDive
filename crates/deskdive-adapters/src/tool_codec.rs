@@ -159,6 +159,7 @@ pub enum DecodedPayload {
     Sequence(ActionSequence),
     Semantic(SemanticAction),
     Observe(ObserveQuery),
+    Objective(deskdive_core::objective::ObjectiveReport),
 }
 
 /// A decoded, protocol-confirmed tool proposal (moment 1 before `Owner` admission).
@@ -321,6 +322,28 @@ impl XmlTagCodec {
 
 fn shared_tool_definitions() -> ToolDefinitions {
     ToolDefinitions(vec![
+        ToolDefinition {
+            name: "report_objective".to_string(),
+            description: "Report progress on the operator's objective. This is the only way an objective can be completed: a spoken reply alone never completes it. Call status=complete only when the intended effect is visible in the freshest observation, and describe that evidence.".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["in_progress", "blocked", "complete"]
+                    },
+                    "evidence": {
+                        "type": "string",
+                        "description": "What is now visible on the desktop that shows the objective's effect"
+                    },
+                    "irreversible": {
+                        "type": "boolean",
+                        "description": "true if completing this objective performed consequential actions (sending, deleting, purchasing)"
+                    }
+                },
+                "required": ["status"]
+            }),
+        },
         ToolDefinition {
             name: "desktop_act".to_string(),
             description: "Execute a desktop action, timed update block, semantic action, or guarded workflow using full-source normalized coordinates (0.0..=1.0 or 0..=1000).".to_string(),
@@ -1154,6 +1177,47 @@ fn decode_json_tool_call(
             index,
             raw_name: raw_name.to_string(),
             payload: DecodedPayload::Observe(query),
+            post_action,
+            return_observation,
+        });
+    }
+
+    if raw_name == "report_objective" {
+        let status = match args.get("status").and_then(Value::as_str) {
+            Some("complete") => deskdive_core::objective::ObjectiveReportStatus::Complete,
+            Some("blocked") => deskdive_core::objective::ObjectiveReportStatus::Blocked,
+            Some("in_progress") => deskdive_core::objective::ObjectiveReportStatus::InProgress,
+            Some(other) => {
+                return Err(ToolDecodeError::InvalidParameter(format!(
+                    "unknown report_objective status `{other}`"
+                )));
+            }
+            None => {
+                return Err(ToolDecodeError::MissingField(
+                    "report_objective requires `status`".to_string(),
+                ));
+            }
+        };
+        let evidence = args
+            .get("evidence")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(2048)
+            .collect::<String>();
+        let irreversible = args
+            .get("irreversible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return Ok(DecodedProposal {
+            call_id,
+            index,
+            raw_name: raw_name.to_string(),
+            payload: DecodedPayload::Objective(deskdive_core::objective::ObjectiveReport {
+                status,
+                evidence,
+                irreversible,
+            }),
             post_action,
             return_observation,
         });

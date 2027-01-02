@@ -758,3 +758,25 @@ impl ObjectiveTracker {
         )
     }
 }
+
+/// Model-side status report about the operator's objective (`report_objective`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectiveReportStatus {
+    InProgress,
+    Blocked,
+    Complete,
+}
+
+/// Payload of the `report_objective` tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectiveReport {
+    pub status: ObjectiveReportStatus,
+    /// What is visible on the desktop that supports the claim.
+    #[serde(default)]
+    pub evidence: String,
+    /// Completing this objective performed consequential actions.
+    #[serde(default)]
+    pub irreversible: bool,
+}

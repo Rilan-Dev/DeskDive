@@ -7,6 +7,7 @@ pub mod duplex_session;
 pub mod ipc;
 pub mod mcp;
 pub mod memory;
+pub mod objectives;
 pub mod recorder;
 pub mod secrets;
 pub mod telemetry;
@@ -14,10 +15,10 @@ pub mod tool_codec;
 pub mod turn_client;
 
 pub use config::{
-    BoundariesConfig, CONFIG_SCHEMA_VERSION, ConfigError, ControlConfig, DeskdiveConfig,
-    ProviderConfig, ProviderKind, ResolvedConfig, ResolvedProvider, RouteTarget, RoutingConfig,
-    ToolCodecKind, TopologyKind, UiConfig, append_query_params, default_config_path, load_config,
-    load_config_from_str, resolve_config,
+    AutoResumePolicy, BoundariesConfig, CONFIG_SCHEMA_VERSION, ConfigError, ControlConfig,
+    DeskdiveConfig, ObjectivesConfig, ProviderConfig, ProviderKind, ResolvedConfig,
+    ResolvedProvider, RouteTarget, RoutingConfig, ToolCodecKind, TopologyKind, UiConfig,
+    append_query_params, default_config_path, load_config, load_config_from_str, resolve_config,
 };
 pub use connect::{
     ConnectOutcome, HostKind, connect_host, disconnect_host, resolve_host_config_path,
@@ -40,6 +41,7 @@ pub use memory::{
     WarmKeyframe, WarmTier, append_durable_memory, load_durable_memory, save_durable_memory,
     sha256_bytes, sha256_hex,
 };
+pub use objectives::{MAX_STORED_BYTES, ObjectiveStore};
 pub use recorder::{DesktopRecorder, FfmpegProbe, RecordResult, probe_system_ffmpeg};
 pub use secrets::{ResolvedSecret, SecretError, SecretResolver, SecretSource, redact_secrets};
 pub use telemetry::{
