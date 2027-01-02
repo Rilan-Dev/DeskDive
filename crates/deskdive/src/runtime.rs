@@ -396,7 +396,10 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
     let (raw_cfg, source_path) = load_config(cli.config.as_deref()).map_err(|e| format!("{e}"))?;
     let secrets = SecretResolver::new();
     let resolved = resolve_config(&raw_cfg, source_path, &secrets).map_err(|e| format!("{e}"))?;
-    let config_dir = source_path.parent().map(Path::to_path_buf);
+    let config_dir = source_path
+        .as_deref()
+        .and_then(Path::parent)
+        .or_else(|| default_config_path().parent().map(Path::to_path_buf));
     let mut objectives = ObjectiveRuntime::from_config(&raw_cfg.objectives, config_dir.as_deref());
     let recovery_note = objectives.recovery_note();
     let explicit_task = task_args.task.is_some() || task_args.prompt.is_some();
@@ -1504,7 +1507,7 @@ async fn execute_http_session(
                 is_fixture_mode,
                 &mut has_observed_geometry,
                 active_source,
-                &mut objectives,
+                objectives,
                 proposal,
                 &mut effects_out,
             )
@@ -2793,7 +2796,7 @@ async fn execute_duplex_session(
                                             is_fixture_mode,
                                             &mut has_observed_geometry,
                                             ProposalSource::Brain,
-                                            &mut objectives,
+                                            objectives,
                                             prop,
                                             &mut effects_out,
                                         )
@@ -3029,7 +3032,7 @@ async fn execute_duplex_session(
                                                 is_fixture_mode,
                                                 &mut has_observed_geometry,
                                                 ProposalSource::Duplex,
-                                                &mut objectives,
+                                                objectives,
                                                 prop,
                                                 &mut effects_out,
                                             )
