@@ -1049,6 +1049,12 @@ impl ObjectiveRuntime {
         if self.claimed_complete || self.tracker.outstanding_effects() > 0 {
             return None;
         }
+        // A purely conversational reply before any action is not unfinished
+        // work: the operator can simply continue speaking. Only sessions that
+        // have already executed at least one action may be nudged onward.
+        if self.tracker.receipts().is_empty() {
+            return None;
+        }
         if self.continuations_used >= self.max_continuations {
             return None;
         }
