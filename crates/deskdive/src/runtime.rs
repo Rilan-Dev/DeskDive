@@ -396,6 +396,10 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
     let (raw_cfg, source_path) = load_config(cli.config.as_deref()).map_err(|e| format!("{e}"))?;
     let secrets = SecretResolver::new();
     let resolved = resolve_config(&raw_cfg, source_path, &secrets).map_err(|e| format!("{e}"))?;
+    let config_dir = source_path.parent().map(Path::to_path_buf);
+    let mut objectives = ObjectiveRuntime::from_config(&raw_cfg.objectives, config_dir.as_deref());
+    let recovery_note = objectives.recovery_note();
+    let explicit_task = task_args.task.is_some() || task_args.prompt.is_some();
 
     let effective_mode = mode.unwrap_or(resolved.task_kind);
     let hud = EffectiveHud {
@@ -414,11 +418,19 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         skin: cli.skin.clone().unwrap_or_else(|| "default".to_string()),
     };
 
-    let prompt = task_args
-        .task
-        .clone()
-        .or_else(|| task_args.prompt.clone())
-        .unwrap_or_else(|| "Inspect the current desktop state and report readiness.".to_string());
+    let prompt = {
+        let base = task_args
+            .task
+            .clone()
+            .or_else(|| task_args.prompt.clone())
+            .unwrap_or_else(|| {
+                "Inspect the current desktop state and report readiness.".to_string()
+            });
+        match recovery_note {
+            Some(note) => format!("{base}\n\n{note}"),
+            None => base,
+        }
+    };
     let primary_provider_name = match &resolved.routes.topology {
         Topology::BrainOnly { brain } | Topology::Split { brain, .. } => brain.provider.as_str(),
         Topology::FullDuplex { duplex } | Topology::Hybrid { duplex, .. } => {
@@ -443,6 +455,9 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         resolved.boundaries.clone(),
     );
     owner.set_native_wayland(native_wayland);
+    if explicit_task {
+        objectives.accept(&prompt, owner.basis.epoch);
+    }
 
     let mut memory = open_session_memory(dev_mode, clock.origin_wall_ms())?;
 
@@ -501,6 +516,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
                 &resolved,
                 &mut owner,
                 &mut memory,
+                &mut objectives,
                 &clock,
                 task_args.codec,
                 &codec,
@@ -525,6 +541,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
                 &resolved,
                 &mut owner,
                 &mut memory,
+                &mut objectives,
                 &clock,
                 task_args.codec,
                 &codec,
@@ -547,6 +564,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
     };
 
     hud_handle.clear();
+    objectives.persist_if_dirty();
 
     if cli.json {
         let json_out = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -559,6 +577,9 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         }
         if !report.effects.is_empty() {
             println!("[effects settled: {}]", report.effects.len());
+        }
+        if let Some(line) = &report.objective {
+            println!("[objective] {line}");
         }
     }
 
@@ -929,17 +950,18 @@ impl ObjectiveRuntime {
         latest_observation: Option<&Observation>,
     ) -> (bool, String) {
         use deskdive_core::objective::VerificationFailure;
-        let Some(objective) = self.tracker.objective() else {
+        let Some((turn_id, state)) = self
+            .tracker
+            .objective()
+            .map(|objective| (objective.turn_id, objective.state))
+        else {
             return (
                 false,
                 "No objective is open; ask the operator what they want.".to_string(),
             );
         };
-        if objective.state.terminal() {
-            return (
-                true,
-                format!("The objective is already {}.", objective.state.label()),
-            );
+        if state.terminal() {
+            return (true, format!("The objective is already {}.", state.label()));
         }
         if report.irreversible {
             self.tracker.mark_consequential();
@@ -950,7 +972,7 @@ impl ObjectiveRuntime {
                 (true, self.tracker.prompt_summary())
             }
             ObjectiveReportStatus::Blocked => {
-                let turn = objective.turn_id;
+                let turn = turn_id;
                 self.tracker
                     .transition(turn, ObjectiveState::AwaitingClarification);
                 self.persist_if_dirty();
@@ -1180,6 +1202,7 @@ async fn execute_http_session(
     resolved: &ResolvedConfig,
     owner: &mut Owner,
     memory: &mut Memory,
+    objectives: &mut ObjectiveRuntime,
     clock: &SessionClock,
     cli_codec: Option<CodecArg>,
     codec: &CodecBackend,
@@ -1400,6 +1423,19 @@ async fn execute_http_session(
                 turn_id: turn_idx as u64,
                 pure_reply: true,
             });
+            let asked_question = turn_out.decoded.visible_text.trim_end().ends_with('?');
+            if !asked_question
+                && let Some(nudge) = objectives.continuation_nudge()
+            {
+                messages.push(TurnMessage {
+                    role: TurnRole::User,
+                    content: vec![TurnContent::Text(nudge)],
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                });
+                continue;
+            }
             break;
         }
 
@@ -1467,8 +1503,8 @@ async fn execute_http_session(
                 &holds,
                 is_fixture_mode,
                 &mut has_observed_geometry,
-                &mut objectives,
                 active_source,
+                &mut objectives,
                 proposal,
                 &mut effects_out,
             )
@@ -1512,6 +1548,7 @@ async fn execute_http_session(
         effects: effects_out,
         usage: total_usage,
         turns_executed,
+        objective: objectives.status_line(),
     })
 }
 
@@ -1950,6 +1987,7 @@ async fn settle_owner_commands(
                 });
                 let released = handle_settlement_followups(
                     &mut SettlementCtx {
+ objectives,
                         owner,
                         memory,
                         clock,
@@ -2048,6 +2086,7 @@ async fn settle_owner_commands(
                 });
                 let _ = handle_settlement_followups(
                     &mut SettlementCtx {
+ objectives,
                         owner,
                         memory,
                         clock,
@@ -2209,6 +2248,7 @@ async fn settle_owner_commands(
                         });
                         let _ = handle_settlement_followups(
                             &mut SettlementCtx {
+ objectives,
                                 owner,
                                 memory,
                                 clock,
@@ -2268,6 +2308,7 @@ async fn settle_owner_commands(
                     });
                     let _ = handle_settlement_followups(
                         &mut SettlementCtx {
+ objectives,
                             owner,
                             memory,
                             clock,
@@ -2402,6 +2443,7 @@ async fn execute_duplex_session(
     resolved: &ResolvedConfig,
     owner: &mut Owner,
     memory: &mut Memory,
+    objectives: &mut ObjectiveRuntime,
     clock: &SessionClock,
     cli_codec: Option<CodecArg>,
     codec: &CodecBackend,
@@ -2750,8 +2792,8 @@ async fn execute_duplex_session(
                                             &holds,
                                             is_fixture_mode,
                                             &mut has_observed_geometry,
-        &mut objectives,
                                             ProposalSource::Brain,
+                                            &mut objectives,
                                             prop,
                                             &mut effects_out,
                                         )
@@ -2986,8 +3028,8 @@ async fn execute_duplex_session(
                                                 &holds,
                                                 is_fixture_mode,
                                                 &mut has_observed_geometry,
-        &mut objectives,
                                                 ProposalSource::Duplex,
+                                                &mut objectives,
                                                 prop,
                                                 &mut effects_out,
                                             )
@@ -3200,6 +3242,7 @@ async fn execute_duplex_session(
         effects: effects_out,
         usage: total_usage,
         turns_executed,
+        objective: objectives.status_line(),
     })
 }
 
