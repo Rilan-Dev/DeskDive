@@ -1428,9 +1428,7 @@ async fn execute_http_session(
                 pure_reply: true,
             });
             let asked_question = turn_out.decoded.visible_text.trim_end().ends_with('?');
-            if !asked_question
-                && let Some(nudge) = objectives.continuation_nudge()
-            {
+            if !asked_question && let Some(nudge) = objectives.continuation_nudge() {
                 messages.push(TurnMessage {
                     role: TurnRole::User,
                     content: vec![TurnContent::Text(nudge)],
@@ -1991,7 +1989,7 @@ async fn settle_owner_commands(
                 });
                 let released = handle_settlement_followups(
                     &mut SettlementCtx {
- objectives,
+                        objectives,
                         owner,
                         memory,
                         clock,
@@ -2090,7 +2088,7 @@ async fn settle_owner_commands(
                 });
                 let _ = handle_settlement_followups(
                     &mut SettlementCtx {
- objectives,
+                        objectives,
                         owner,
                         memory,
                         clock,
@@ -2225,7 +2223,13 @@ async fn settle_owner_commands(
                                 reason: reason.clone(),
                             },
                         });
-                        record_owner_timeline_cmds(&settled_cmds, memory, clock, owner, objectives)?;
+                        record_owner_timeline_cmds(
+                            &settled_cmds,
+                            memory,
+                            clock,
+                            owner,
+                            objectives,
+                        )?;
                         let t_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
                             mono_us: ev.mono_us,
                             source: ev.source,
@@ -2252,7 +2256,7 @@ async fn settle_owner_commands(
                         });
                         let _ = handle_settlement_followups(
                             &mut SettlementCtx {
- objectives,
+                                objectives,
                                 owner,
                                 memory,
                                 clock,
@@ -2312,7 +2316,7 @@ async fn settle_owner_commands(
                     });
                     let _ = handle_settlement_followups(
                         &mut SettlementCtx {
- objectives,
+                            objectives,
                             owner,
                             memory,
                             clock,
@@ -2624,493 +2628,242 @@ async fn execute_duplex_session(
         }
 
         tokio::select! {
-                    biased;
-                    _ = session_cancel.cancelled() => {
-                        let release = ports.input.emergency_release();
-                        if let Some(ctrl) = &audio_ctrl {
-                            ctrl.halt_playback();
-                        }
-                        if let Some(bc) = brain_cancel.take() {
-                            bc.cancel();
-                        }
+            biased;
+            _ = session_cancel.cancelled() => {
+                let release = ports.input.emergency_release();
+                if let Some(ctrl) = &audio_ctrl {
+                    ctrl.halt_playback();
+                }
+                if let Some(bc) = brain_cancel.take() {
+                    bc.cancel();
+                }
 
-                        let audio_end_ms = audio_ctrl.as_ref().and_then(|ctrl| {
-                            let cursor = ctrl.playback_cursor();
-                            (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
-                                .then_some(cursor.played_ms)
-                        });
-                        let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt { audio_end_ms })).await;
-                        let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
-                        duplex_cancel.cancel();
+                let audio_end_ms = audio_ctrl.as_ref().and_then(|ctrl| {
+                    let cursor = ctrl.playback_cursor();
+                    (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
+                        .then_some(cursor.played_ms)
+                });
+                let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt { audio_end_ms })).await;
+                let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
+                duplex_cancel.cancel();
 
-                        let cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                        record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives)?;
-                        break;
+                let cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
+                record_owner_timeline_cmds(&cmds, memory, clock, owner, objectives)?;
+                break;
+            }
+            takeover_res = takeover_rx.recv(), if !is_fixture_mode => {
+                if let Ok(ev) = takeover_res {
+                    let t_start = Instant::now();
+                    let release = ports.input.emergency_release();
+                    if let Some(ctrl) = &audio_ctrl {
+                        ctrl.halt_playback();
                     }
-                    takeover_res = takeover_rx.recv(), if !is_fixture_mode => {
-                        if let Ok(ev) = takeover_res {
-                            let t_start = Instant::now();
-                            let release = ports.input.emergency_release();
-                            if let Some(ctrl) = &audio_ctrl {
+                    if let Some(bc) = brain_cancel.take() {
+                        bc.cancel();
+                    }
+
+                    let audio_end_ms = audio_ctrl.as_ref().and_then(|ctrl| {
+                        let cursor = ctrl.playback_cursor();
+                        (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
+                            .then_some(cursor.played_ms)
+                    });
+                    let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt { audio_end_ms })).await;
+                    let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
+                    duplex_cancel.cancel();
+
+                    let cmds1 = owner.handle(OwnerEvent::PhysicalTakeover {
+                        mono_us: ev.mono_us,
+                        source: ev.source,
+                    });
+                    record_owner_timeline_cmds(&cmds1, memory, clock, owner, objectives)?;
+                    let cmds2 = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
+                    record_owner_timeline_cmds(&cmds2, memory, clock, owner, objectives)?;
+
+                    let lat_ms = u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    emit_effect(&EffectEvent {
+                        proposal_source: ProposalSource::Cli,
+                        effect_id: LogicalEffectId(0),
+                        frame_to_action_ms: None,
+                        takeover_latency_ms: Some(lat_ms),
+                        disposition: &EffectDisposition::Rejected {
+                            reason: format!("physical takeover via {:?}", ev.source),
+                        },
+                    });
+                    break;
+                }
+            }
+            _ = audio_tick.tick(), if audio_ctrl.is_some() => {
+                if let Some(ctrl) = &audio_ctrl {
+                    while let Some(chunk) = ctrl.try_recv_processed() {
+                        if chunk.origin == AudioOrigin::Operator && chunk.vad_active {
+                            last_operator_audio_at = Some(Instant::now());
+                            first_audio_out_recorded = false;
+                            if playback_active {
+                                let barge_started = Instant::now();
                                 ctrl.halt_playback();
-                            }
-                            if let Some(bc) = brain_cancel.take() {
-                                bc.cancel();
-                            }
-
-                            let audio_end_ms = audio_ctrl.as_ref().and_then(|ctrl| {
+                                playback_active = false;
                                 let cursor = ctrl.playback_cursor();
-                                (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
-                                    .then_some(cursor.played_ms)
-                            });
-                            let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt { audio_end_ms })).await;
-                            let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
-                            duplex_cancel.cancel();
-
-                            let cmds1 = owner.handle(OwnerEvent::PhysicalTakeover {
-                                mono_us: ev.mono_us,
-                                source: ev.source,
-                            });
-                            record_owner_timeline_cmds(&cmds1, memory, clock, owner, objectives)?;
-                            let cmds2 = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                            record_owner_timeline_cmds(&cmds2, memory, clock, owner, objectives)?;
-
-                            let lat_ms = u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            emit_effect(&EffectEvent {
-                                proposal_source: ProposalSource::Cli,
-                                effect_id: LogicalEffectId(0),
-                                frame_to_action_ms: None,
-                                takeover_latency_ms: Some(lat_ms),
-                                disposition: &EffectDisposition::Rejected {
-                                    reason: format!("physical takeover via {:?}", ev.source),
-                                },
-                            });
-                            break;
-                        }
-                    }
-                    _ = audio_tick.tick(), if audio_ctrl.is_some() => {
-                        if let Some(ctrl) = &audio_ctrl {
-                            while let Some(chunk) = ctrl.try_recv_processed() {
-                                if chunk.origin == AudioOrigin::Operator && chunk.vad_active {
-                                    last_operator_audio_at = Some(Instant::now());
-                                    first_audio_out_recorded = false;
-                                    if playback_active {
-                                        let barge_started = Instant::now();
-                                        ctrl.halt_playback();
-                                        playback_active = false;
-                                        let cursor = ctrl.playback_cursor();
-                                        let audio_end_ms = (duplex_caps.remote_truncate
-                                            && cursor.position_source != PositionSource::Unknown)
-                                            .then_some(cursor.played_ms);
-                                        let _ = feed_tx
-                                            .send(DuplexFeedItem::Control(DuplexControl::Interrupt {
-                                                audio_end_ms,
-                                            }))
-                                            .await;
-                                        let silence_ms = u64::try_from(barge_started.elapsed().as_millis())
-                                            .unwrap_or(u64::MAX);
-                                        let pb_cmds = owner.handle(OwnerEvent::PlaybackUpdated(PlaybackFact {
-                                            item_id: cursor.item_id,
-                                            span: TimeSpan::instant(chunk.mono_us),
-                                            played_ms: cursor.played_ms,
-                                            confidence: cursor.position_source,
-                                            interrupted: true,
-                                            aligned_text: None,
-                                        }));
-                                        record_owner_timeline_cmds(&pb_cmds, memory, clock, owner, objectives)?;
-                                        emit_model_activity(&ModelActivityEvent {
-                                            role: "duplex",
-                                            audio_in_to_audio_out_ms: None,
-                                            barge_in_to_silence_ms: Some(silence_ms),
-                                            position_source: cursor.position_source,
-                                            http_ttft_ms: None,
-                                            prompt_cache_hit_tokens: None,
-                                            input_tokens: None,
-                                            output_tokens: None,
-                                            reconnects,
-                                        });
-                                    }
-                                    let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
-                                        origin: chunk.origin,
-                                        text: None,
-                                        mono_us: chunk.mono_us,
-                                    });
-                                    record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
-                                } else if chunk.origin == AudioOrigin::World {
-                                    let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
-                                        origin: AudioOrigin::World,
-                                        text: None,
-                                        mono_us: chunk.mono_us,
-                                    });
-                                    record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
-                                }
-
-                                if chunk.origin == AudioOrigin::Operator || duplex_caps.separate_world_audio {
-                                    let _ = feed_tx
-                                        .send(DuplexFeedItem::Audio {
-                                            origin: chunk.origin,
-                                            pcm16: chunk.pcm16,
-                                            sample_rate_hz: chunk.sample_rate_hz,
-                                            mono_us: chunk.mono_us,
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    brain_done = async {
-                        match brain_rx.as_mut() {
-                            Some(rx) => rx.await,
-                            None => std::future::pending().await,
-                        }
-                    }, if brain_rx.is_some() => {
-                        brain_rx = None;
-                        brain_cancel = None;
-                        if let Ok((task_id, res)) = brain_done {
-                            match res {
-                                Ok(brain_out) => {
-                                    accumulate_usage(&mut total_usage, brain_out.usage);
-                                    if !brain_out.decoded.visible_text.is_empty() {
-                                        final_text = brain_out.decoded.visible_text.clone();
-                                    }
-                                    if !brain_out.reasoning.is_empty() {
-                                        if !final_reasoning.is_empty() {
-                                            final_reasoning.push('\n');
-                                        }
-                                        final_reasoning.push_str(&brain_out.reasoning);
-                                    }
-                                    let mut takeover_event = None;
-                                    for prop in brain_out.decoded.proposals {
-                                        if session_cancel.is_cancelled() || takeover_event.is_some() {
-                                            break;
-                                        }
-                                        let tool_res = apply_proposal_to_owner(
-                                            owner,
-                                            memory,
-                                            clock,
-                                            ports,
-                                            hud_handle,
-                                            session_cancel,
-                                            takeover_rx,
-                                            &mut takeover_event,
-                                            &holds,
-                                            is_fixture_mode,
-                                            &mut has_observed_geometry,
-                                            ProposalSource::Brain,
-                                            objectives,
-                                            prop,
-                                            &mut effects_out,
-                                        )
-                                        .await?;
-                                        if takeover_event.is_some() {
-                                            break;
-                                        }
-                                        let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
-                                    }
-                                    if takeover_event.is_some() {
-                                        halt_duplex_on_takeover(
-                                            audio_ctrl.as_ref(),
-                                            &mut brain_cancel,
-                                            &duplex_caps,
-                                            &feed_tx,
-                                            &duplex_cancel,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
-                                    record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives)?;
-                                    let _ = feed_tx
-                                        .send(DuplexFeedItem::SemanticDiff {
-                                            app_id: None,
-                                            summary: format!(
-                                                "Brain task {task_id} completed: {}",
-                                                brain_out.decoded.visible_text
-                                            ),
-                                            mono_us: clock.now_us(),
-                                        })
-                                        .await;
-                                }
-                                Err(err_msg) => {
-                                    let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
-                                    record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives)?;
-                                    let _ = feed_tx
-                                        .send(DuplexFeedItem::SemanticDiff {
-                                            app_id: None,
-                                            summary: format!("Brain task {task_id} failed: {err_msg}"),
-                                            mono_us: clock.now_us(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    maybe_out = out_rx.recv(), if !out_closed => {
-                        match maybe_out {
-                            Some(DuplexOutputEvent::AudioDelta { pcm16, sample_rate_hz, .. }) => {
-                                playback_active = true;
-                                if let Some(ctrl) = &audio_ctrl {
-                                    ctrl.enqueue_playback_pcm16(playback_item_id, &pcm16, sample_rate_hz);
-                                    if !first_audio_out_recorded {
-                                        first_audio_out_recorded = true;
-                                        let audio_rtt = last_operator_audio_at.map(|t| {
-                                            u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
-                                        });
-                                        let pos_src = ctrl.playback_cursor().position_source;
-                                        emit_model_activity(&ModelActivityEvent {
-                                            role: "duplex",
-                                            audio_in_to_audio_out_ms: audio_rtt,
-                                            barge_in_to_silence_ms: None,
-                                            position_source: pos_src,
-                                            http_ttft_ms: None,
-                                            prompt_cache_hit_tokens: None,
-                                            input_tokens: None,
-                                            output_tokens: None,
-                                            reconnects,
-                                        });
-                                    }
-                                }
-                            }
-                            Some(DuplexOutputEvent::TextDelta { text, .. }) => {
-                                final_text.push_str(&text);
-                            }
-                            Some(DuplexOutputEvent::ReasoningDelta { text, .. }) => {
-                                if !final_reasoning.is_empty() && !final_reasoning.ends_with('\n') {
-                                    final_reasoning.push('\n');
-                                }
-                                final_reasoning.push_str(&text);
-                            }
-                            Some(DuplexOutputEvent::Transcript { origin, text, is_final }) => {
-                                let mono_us = clock.now_us();
-                                let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
-                                    origin,
-                                    text: Some(text.clone()),
-                                    mono_us,
-                                });
-                                record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
-                                if is_final {
-                                    let norm = text.trim().to_ascii_lowercase();
-                                    if norm == "stop" || norm == "\u{505c}\u{6b62}" {
-                                        // Owner strictly verifies `origin.has_command_authority()` so World grants zero authority.
-                                        let stop_cmds = owner.handle(OwnerEvent::VoiceStopRequested {
-                                            origin,
-                                            mono_us,
-                                        });
-                                        record_owner_timeline_cmds(&stop_cmds, memory, clock, owner, objectives)?;
-                                        if origin.has_command_authority() {
-                                            objectives.cancel_current();
-                                            if let Some(ctrl) = &audio_ctrl {
-                                                ctrl.halt_playback();
-                                            }
-                                            playback_active = false;
-                                            let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
-                                            closing_sent = true;
-                                        }
-                                    } else if origin == AudioOrigin::Reply {
-                                        final_speech.push_str(&text);
-                                    } else if origin == AudioOrigin::Operator {
-                                        objectives.handle_operator_transcript(
-                                            &text,
-                                            owner.basis.epoch,
-                                            owner.timeline.latest_observation(),
-                                        );
-                                    }
-                                }
-                            }
-                            Some(DuplexOutputEvent::ToolCallProposed {
-                                call_id,
-                                name,
-                                arguments_json,
-                                ..
-                            }) => {
-                                turn_had_tool_call = true;
-                                if (name == "delegate_to_brain" || name == "ask_brain")
-                                    && let (Some(br), Some(bp)) = (brain_route, brain_provider)
-                                {
-                                    if brain_rx.is_some() || owner.active_brain_task.is_some() {
-                                        let busy_res = ToolResult {
-                                            call_id,
-                                            effect_id: None,
-                                            ok: false,
-                                            summary: "at most one async Brain task may run in Hybrid mode".to_string(),
-                                            disposition: Some(EffectDisposition::Rejected {
-                                                reason: "brain reservation busy".to_string(),
-                                            }),
-                                            observation: None,
-                                        };
-                                        let _ = feed_tx.send(DuplexFeedItem::ToolResult(busy_res)).await;
-                                        continue;
-                                    }
-                                    let task_id = next_brain_task_id;
-                                    next_brain_task_id += 1;
-                                    let del_cmds = owner.handle(OwnerEvent::DelegateToBrain { task_id });
-                                    record_owner_timeline_cmds(&del_cmds, memory, clock, owner, objectives)?;
-
-                                    let obs_ref = owner
-                                        .timeline
-                                        .latest_observation()
-                                        .map(Observation::as_ref)
-                                        .ok_or_else(|| "missing observation for Hybrid brain task".to_string())?;
-                                    let brain_backend =
-                                        TurnBackend::from_resolved(bp, resolved.model_timeout_secs)?;
-                                    let mut content_parts = vec![TurnContent::Text(format!(
-                                        "Hybrid Duplex delegated task:\nUser goal: {prompt}\nDelegation args: {arguments_json}"
-                                    ))];
-                                    if let Some(obs) = owner.timeline.latest_observation()
-                                        && let Some(img) = &obs.encoded
-                                    {
-                                        content_parts.push(TurnContent::Image(img.clone()));
-                                    }
-                                    let brain_codec = CodecBackend::for_provider(cli_codec, Some(bp));
-                                    let brain_req = TurnRequest {
-                                        model: br.model.clone(),
-                                        messages: vec![TurnMessage {
-                                            role: TurnRole::User,
-                                            content: content_parts,
-                                            reasoning_content: None,
-                                            tool_calls: Vec::new(),
-                                            tool_call_id: None,
-                                        }],
-                                        projection: None,
-                                        tools: brain_codec.definitions(),
-                                        extra_body: bp.extra_body.clone(),
-                                        draft_key: None,
-                                        speculative: false,
-                                    };
-                                    let b_cancel = Cancel::new();
-                                    let b_cancel_clone = b_cancel.clone();
-                                    let (tx_done, rx_done) = tokio::sync::oneshot::channel();
-                                    tokio::spawn(async move {
-                                        let res = run_single_turn_with_cancel(
-                                            &brain_backend,
-                                            "brain",
-                                            brain_req,
-                                            &brain_codec,
-                                            obs_ref,
-                                            b_cancel_clone,
-                                        )
-                                        .await;
-                                        let _ = tx_done.send((task_id, res));
-                                    });
-                                    brain_cancel = Some(b_cancel);
-                                    brain_rx = Some(rx_done);
-                                    let ack = ToolResult {
-                                        call_id,
-                                        effect_id: None,
-                                        ok: true,
-                                        summary: format!("delegated task {task_id} to async Brain"),
-                                        disposition: Some(EffectDisposition::Applied),
-                                        observation: None,
-                                    };
-                                    let _ = feed_tx.send(DuplexFeedItem::ToolResult(ack)).await;
-                                    continue;
-                                }
-
-                                let obs_ref = owner
-                                    .timeline
-                                    .latest_observation()
-                                    .map(Observation::as_ref)
-                                    .ok_or_else(|| "missing observation in timeline".to_string())?;
-                                let mut decoder = codec.decoder(obs_ref);
-                                decoder.push_tool_delta(0, Some(&call_id), Some(&name), &arguments_json);
-                                match decoder.finish() {
-                                    Ok(decoded) if !decoded.proposals.is_empty() => {
-                                        let mut takeover_event = None;
-                                        for prop in decoded.proposals {
-                                            if session_cancel.is_cancelled() || takeover_event.is_some() {
-                                                break;
-                                            }
-                                            let tool_res = apply_proposal_to_owner(
-                                                owner,
-                                                memory,
-                                                clock,
-                                                ports,
-                                                hud_handle,
-                                                session_cancel,
-                                                takeover_rx,
-                                                &mut takeover_event,
-                                                &holds,
-                                                is_fixture_mode,
-                                                &mut has_observed_geometry,
-                                                ProposalSource::Duplex,
-                                                objectives,
-                                                prop,
-                                                &mut effects_out,
-                                            )
-                                            .await?;
-                                            if takeover_event.is_some() {
-                                                break;
-                                            }
-                                            let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
-                                        }
-                                        if takeover_event.is_some() {
-                                            halt_duplex_on_takeover(
-                                                audio_ctrl.as_ref(),
-                                                &mut brain_cancel,
-                                                &duplex_caps,
-                                                &feed_tx,
-                                                &duplex_cancel,
-                                            )
-                                            .await;
-                                            break;
-                                        }
-                                    }
-                                    Ok(_) => {
-                                        let noop = ToolResult {
-                                            call_id,
-                                            effect_id: None,
-                                            ok: false,
-                                            summary: format!("unhandled tool `{name}`"),
-                                            disposition: Some(EffectDisposition::Rejected {
-                                                reason: "no decoded proposal".to_string(),
-                                            }),
-                                            observation: None,
-                                        };
-                                        let _ = feed_tx.send(DuplexFeedItem::ToolResult(noop)).await;
-                                    }
-                                    Err(err) => {
-                                        let bad = ToolResult {
-                                            call_id,
-                                            effect_id: None,
-                                            ok: false,
-                                            summary: err.to_string(),
-                                            disposition: Some(EffectDisposition::Rejected {
-                                                reason: err.to_string(),
-                                            }),
-                                            observation: None,
-                                        };
-                                        let _ = feed_tx.send(DuplexFeedItem::ToolResult(bad)).await;
-                                    }
-                                }
-                            }
-                            Some(DuplexOutputEvent::ResponseCancelled { .. }) => {
-                                playback_active = false;
-                                turn_had_tool_call = false;
-                            }
-                            Some(DuplexOutputEvent::ResponseDone { .. }) => {
-                                playback_active = false;
-                                playback_item_id += 1;
-                                turns_executed += 1;
-                                let ans_cmds = owner.handle(OwnerEvent::ResponseAnswered {
-                                    turn_id: turns_executed as u64,
-                                    pure_reply: !turn_had_tool_call,
-                                });
-                                record_owner_timeline_cmds(&ans_cmds, memory, clock, owner, objectives)?;
-                                if let Some(nudge) = objectives.continuation_nudge() {
-                                    let _ = feed_tx
-                                        .send(DuplexFeedItem::SemanticDiff {
-                                            app_id: None,
-                                            summary: nudge,
-                                            mono_us: clock.now_us(),
-                                        })
-                                        .await;
-                                }
-                                let pos_src = audio_ctrl
-                                    .as_ref()
-                                    .map_or(PositionSource::Unknown, |c| c.playback_cursor().position_source);
+                                let audio_end_ms = (duplex_caps.remote_truncate
+                                    && cursor.position_source != PositionSource::Unknown)
+                                    .then_some(cursor.played_ms);
+                                let _ = feed_tx
+                                    .send(DuplexFeedItem::Control(DuplexControl::Interrupt {
+                                        audio_end_ms,
+                                    }))
+                                    .await;
+                                let silence_ms = u64::try_from(barge_started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                let pb_cmds = owner.handle(OwnerEvent::PlaybackUpdated(PlaybackFact {
+                                    item_id: cursor.item_id,
+                                    span: TimeSpan::instant(chunk.mono_us),
+                                    played_ms: cursor.played_ms,
+                                    confidence: cursor.position_source,
+                                    interrupted: true,
+                                    aligned_text: None,
+                                }));
+                                record_owner_timeline_cmds(&pb_cmds, memory, clock, owner, objectives)?;
                                 emit_model_activity(&ModelActivityEvent {
                                     role: "duplex",
                                     audio_in_to_audio_out_ms: None,
+                                    barge_in_to_silence_ms: Some(silence_ms),
+                                    position_source: cursor.position_source,
+                                    http_ttft_ms: None,
+                                    prompt_cache_hit_tokens: None,
+                                    input_tokens: None,
+                                    output_tokens: None,
+                                    reconnects,
+                                });
+                            }
+                            let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
+                                origin: chunk.origin,
+                                text: None,
+                                mono_us: chunk.mono_us,
+                            });
+                            record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
+                        } else if chunk.origin == AudioOrigin::World {
+                            let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
+                                origin: AudioOrigin::World,
+                                text: None,
+                                mono_us: chunk.mono_us,
+                            });
+                            record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
+                        }
+
+                        if chunk.origin == AudioOrigin::Operator || duplex_caps.separate_world_audio {
+                            let _ = feed_tx
+                                .send(DuplexFeedItem::Audio {
+                                    origin: chunk.origin,
+                                    pcm16: chunk.pcm16,
+                                    sample_rate_hz: chunk.sample_rate_hz,
+                                    mono_us: chunk.mono_us,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            brain_done = async {
+                match brain_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if brain_rx.is_some() => {
+                brain_rx = None;
+                brain_cancel = None;
+                if let Ok((task_id, res)) = brain_done {
+                    match res {
+                        Ok(brain_out) => {
+                            accumulate_usage(&mut total_usage, brain_out.usage);
+                            if !brain_out.decoded.visible_text.is_empty() {
+                                final_text = brain_out.decoded.visible_text.clone();
+                            }
+                            if !brain_out.reasoning.is_empty() {
+                                if !final_reasoning.is_empty() {
+                                    final_reasoning.push('\n');
+                                }
+                                final_reasoning.push_str(&brain_out.reasoning);
+                            }
+                            let mut takeover_event = None;
+                            for prop in brain_out.decoded.proposals {
+                                if session_cancel.is_cancelled() || takeover_event.is_some() {
+                                    break;
+                                }
+                                let tool_res = apply_proposal_to_owner(
+                                    owner,
+                                    memory,
+                                    clock,
+                                    ports,
+                                    hud_handle,
+                                    session_cancel,
+                                    takeover_rx,
+                                    &mut takeover_event,
+                                    &holds,
+                                    is_fixture_mode,
+                                    &mut has_observed_geometry,
+                                    ProposalSource::Brain,
+                                    objectives,
+                                    prop,
+                                    &mut effects_out,
+                                )
+                                .await?;
+                                if takeover_event.is_some() {
+                                    break;
+                                }
+                                let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
+                            }
+                            if takeover_event.is_some() {
+                                halt_duplex_on_takeover(
+                                    audio_ctrl.as_ref(),
+                                    &mut brain_cancel,
+                                    &duplex_caps,
+                                    &feed_tx,
+                                    &duplex_cancel,
+                                )
+                                .await;
+                                break;
+                            }
+                            let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
+                            record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives)?;
+                            let _ = feed_tx
+                                .send(DuplexFeedItem::SemanticDiff {
+                                    app_id: None,
+                                    summary: format!(
+                                        "Brain task {task_id} completed: {}",
+                                        brain_out.decoded.visible_text
+                                    ),
+                                    mono_us: clock.now_us(),
+                                })
+                                .await;
+                        }
+                        Err(err_msg) => {
+                            let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
+                            record_owner_timeline_cmds(&finish_cmds, memory, clock, owner, objectives)?;
+                            let _ = feed_tx
+                                .send(DuplexFeedItem::SemanticDiff {
+                                    app_id: None,
+                                    summary: format!("Brain task {task_id} failed: {err_msg}"),
+                                    mono_us: clock.now_us(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            maybe_out = out_rx.recv(), if !out_closed => {
+                match maybe_out {
+                    Some(DuplexOutputEvent::AudioDelta { pcm16, sample_rate_hz, .. }) => {
+                        playback_active = true;
+                        if let Some(ctrl) = &audio_ctrl {
+                            ctrl.enqueue_playback_pcm16(playback_item_id, &pcm16, sample_rate_hz);
+                            if !first_audio_out_recorded {
+                                first_audio_out_recorded = true;
+                                let audio_rtt = last_operator_audio_at.map(|t| {
+                                    u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+                                });
+                                let pos_src = ctrl.playback_cursor().position_source;
+                                emit_model_activity(&ModelActivityEvent {
+                                    role: "duplex",
+                                    audio_in_to_audio_out_ms: audio_rtt,
                                     barge_in_to_silence_ms: None,
                                     position_source: pos_src,
                                     http_ttft_ms: None,
@@ -3119,113 +2872,364 @@ async fn execute_duplex_session(
                                     output_tokens: None,
                                     reconnects,
                                 });
-                                let should_close = !closing_sent
-                                    && (turns_executed >= max_turns
-                                        || ((is_fixture_mode || audio_ctrl.is_none())
-                                            && !turn_had_tool_call
-                                            && brain_rx.is_none()));
-                                turn_had_tool_call = false;
-                                if should_close {
-                                    closing_sent = true;
+                            }
+                        }
+                    }
+                    Some(DuplexOutputEvent::TextDelta { text, .. }) => {
+                        final_text.push_str(&text);
+                    }
+                    Some(DuplexOutputEvent::ReasoningDelta { text, .. }) => {
+                        if !final_reasoning.is_empty() && !final_reasoning.ends_with('\n') {
+                            final_reasoning.push('\n');
+                        }
+                        final_reasoning.push_str(&text);
+                    }
+                    Some(DuplexOutputEvent::Transcript { origin, text, is_final }) => {
+                        let mono_us = clock.now_us();
+                        let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
+                            origin,
+                            text: Some(text.clone()),
+                            mono_us,
+                        });
+                        record_owner_timeline_cmds(&aud_cmds, memory, clock, owner, objectives)?;
+                        if is_final {
+                            let norm = text.trim().to_ascii_lowercase();
+                            if norm == "stop" || norm == "\u{505c}\u{6b62}" {
+                                // Owner strictly verifies `origin.has_command_authority()` so World grants zero authority.
+                                let stop_cmds = owner.handle(OwnerEvent::VoiceStopRequested {
+                                    origin,
+                                    mono_us,
+                                });
+                                record_owner_timeline_cmds(&stop_cmds, memory, clock, owner, objectives)?;
+                                if origin.has_command_authority() {
+                                    objectives.cancel_current();
+                                    if let Some(ctrl) = &audio_ctrl {
+                                        ctrl.halt_playback();
+                                    }
+                                    playback_active = false;
                                     let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
+                                    closing_sent = true;
                                 }
-                            }
-                            Some(DuplexOutputEvent::SessionResumptionUpdate { handle }) => {
-                                resumption_handle = handle;
-                            }
-                            Some(DuplexOutputEvent::Error(err)) => {
-                                return Err(err.to_string());
-                            }
-                            None => {
-                                out_closed = true;
+                            } else if origin == AudioOrigin::Reply {
+                                final_speech.push_str(&text);
+                            } else if origin == AudioOrigin::Operator {
+                                objectives.handle_operator_transcript(
+                                    &text,
+                                    owner.basis.epoch,
+                                    owner.timeline.latest_observation(),
+                                );
                             }
                         }
                     }
-                    join_res = &mut duplex_task, if !duplex_finished => {
-                        duplex_finished = true;
-                        match join_res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(deskdive_core::ModelError::Cancelled)) => {}
-                            Ok(Err(deskdive_core::ModelError::Connection(msg)))
-                                if !closing_sent
-                                    && !session_cancel.is_cancelled()
-                                    && turns_executed == 0
-                                    && reconnects == 0
-                                    && !is_fixture_mode =>
+                    Some(DuplexOutputEvent::ToolCallProposed {
+                        call_id,
+                        name,
+                        arguments_json,
+                        ..
+                    }) => {
+                        turn_had_tool_call = true;
+                        if (name == "delegate_to_brain" || name == "ask_brain")
+                            && let (Some(br), Some(bp)) = (brain_route, brain_provider)
+                        {
+                            if brain_rx.is_some() || owner.active_brain_task.is_some() {
+                                let busy_res = ToolResult {
+                                    call_id,
+                                    effect_id: None,
+                                    ok: false,
+                                    summary: "at most one async Brain task may run in Hybrid mode".to_string(),
+                                    disposition: Some(EffectDisposition::Rejected {
+                                        reason: "brain reservation busy".to_string(),
+                                    }),
+                                    observation: None,
+                                };
+                                let _ = feed_tx.send(DuplexFeedItem::ToolResult(busy_res)).await;
+                                continue;
+                            }
+                            let task_id = next_brain_task_id;
+                            next_brain_task_id += 1;
+                            let del_cmds = owner.handle(OwnerEvent::DelegateToBrain { task_id });
+                            record_owner_timeline_cmds(&del_cmds, memory, clock, owner, objectives)?;
+
+                            let obs_ref = owner
+                                .timeline
+                                .latest_observation()
+                                .map(Observation::as_ref)
+                                .ok_or_else(|| "missing observation for Hybrid brain task".to_string())?;
+                            let brain_backend =
+                                TurnBackend::from_resolved(bp, resolved.model_timeout_secs)?;
+                            let mut content_parts = vec![TurnContent::Text(format!(
+                                "Hybrid Duplex delegated task:\nUser goal: {prompt}\nDelegation args: {arguments_json}"
+                            ))];
+                            if let Some(obs) = owner.timeline.latest_observation()
+                                && let Some(img) = &obs.encoded
                             {
-                                // Recoverable connection drop during live non-fixture session: reconnect once,
-                                // falling back cleanly from missing resumption handle to handoff digest.
-                                let _ = msg;
-                                reconnects += 1;
-                                let (new_feed_tx, new_feed_rx) = DuplexFeed::channel(128);
-                                let (new_out_tx, new_out_rx) = DuplexOutput::channel(128);
-                                feed_tx = new_feed_tx;
-                                out_rx = new_out_rx;
-                                duplex_cancel = Cancel::new();
-                                let re_backend = DuplexBackend::from_resolved(duplex_provider, resolved.model_timeout_secs)?;
-                                duplex_task = tokio::spawn(re_backend.run(new_feed_rx, new_out_tx, duplex_cancel.clone()));
-                                duplex_finished = false;
-                                out_closed = false;
-                                if resumption_handle.is_none() {
-                                    let digest = build_duplex_handoff_digest(owner, &prompt);
-                                    let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::HandoffDigest(digest))).await;
+                                content_parts.push(TurnContent::Image(img.clone()));
+                            }
+                            let brain_codec = CodecBackend::for_provider(cli_codec, Some(bp));
+                            let brain_req = TurnRequest {
+                                model: br.model.clone(),
+                                messages: vec![TurnMessage {
+                                    role: TurnRole::User,
+                                    content: content_parts,
+                                    reasoning_content: None,
+                                    tool_calls: Vec::new(),
+                                    tool_call_id: None,
+                                }],
+                                projection: None,
+                                tools: brain_codec.definitions(),
+                                extra_body: bp.extra_body.clone(),
+                                draft_key: None,
+                                speculative: false,
+                            };
+                            let b_cancel = Cancel::new();
+                            let b_cancel_clone = b_cancel.clone();
+                            let (tx_done, rx_done) = tokio::sync::oneshot::channel();
+                            tokio::spawn(async move {
+                                let res = run_single_turn_with_cancel(
+                                    &brain_backend,
+                                    "brain",
+                                    brain_req,
+                                    &brain_codec,
+                                    obs_ref,
+                                    b_cancel_clone,
+                                )
+                                .await;
+                                let _ = tx_done.send((task_id, res));
+                            });
+                            brain_cancel = Some(b_cancel);
+                            brain_rx = Some(rx_done);
+                            let ack = ToolResult {
+                                call_id,
+                                effect_id: None,
+                                ok: true,
+                                summary: format!("delegated task {task_id} to async Brain"),
+                                disposition: Some(EffectDisposition::Applied),
+                                observation: None,
+                            };
+                            let _ = feed_tx.send(DuplexFeedItem::ToolResult(ack)).await;
+                            continue;
+                        }
+
+                        let obs_ref = owner
+                            .timeline
+                            .latest_observation()
+                            .map(Observation::as_ref)
+                            .ok_or_else(|| "missing observation in timeline".to_string())?;
+                        let mut decoder = codec.decoder(obs_ref);
+                        decoder.push_tool_delta(0, Some(&call_id), Some(&name), &arguments_json);
+                        match decoder.finish() {
+                            Ok(decoded) if !decoded.proposals.is_empty() => {
+                                let mut takeover_event = None;
+                                for prop in decoded.proposals {
+                                    if session_cancel.is_cancelled() || takeover_event.is_some() {
+                                        break;
+                                    }
+                                    let tool_res = apply_proposal_to_owner(
+                                        owner,
+                                        memory,
+                                        clock,
+                                        ports,
+                                        hud_handle,
+                                        session_cancel,
+                                        takeover_rx,
+                                        &mut takeover_event,
+                                        &holds,
+                                        is_fixture_mode,
+                                        &mut has_observed_geometry,
+                                        ProposalSource::Duplex,
+                                        objectives,
+                                        prop,
+                                        &mut effects_out,
+                                    )
+                                    .await?;
+                                    if takeover_event.is_some() {
+                                        break;
+                                    }
+                                    let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
+                                }
+                                if takeover_event.is_some() {
+                                    halt_duplex_on_takeover(
+                                        audio_ctrl.as_ref(),
+                                        &mut brain_cancel,
+                                        &duplex_caps,
+                                        &feed_tx,
+                                        &duplex_cancel,
+                                    )
+                                    .await;
+                                    break;
                                 }
                             }
-                            Ok(Err(err)) => return Err(err.to_string()),
-                            Err(join_err) => return Err(format!("duplex task panicked: {join_err}")),
-                        }
-                    }
-                    cap_res = async {
-                        match capture_rx.as_mut() {
-                            Some(rx) => rx.await,
-                            None => std::future::pending().await,
-                        }
-                    }, if capture_rx.is_some() => {
-                        capture_rx = None;
-                        match cap_res {
-                            Ok(CaptureOutcome::Ok(obs)) => {
-                                has_observed_geometry = true;
-                                capture_backoff_until = None;
-                                emit_observation(&ObservationEvent {
-                                    acquired_mono_us: obs.acquired.mono_us,
-                                    roi: obs.roi,
-                                    change_ratio: if obs.changed_tiles.is_empty() { 0.0 } else { 1.0 },
-                                    encode_duration_ms: 0,
-                                    image_bytes: obs.encoded.as_ref().map_or(0, |img| img.bytes.len()),
-                                    audio_gaps: 0,
-                                });
-                                // Continuous streaming frames NEVER bump `observation_gen`.
-                                let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-                                    observation: obs.clone(),
-                                    target_invalidated: false,
-                                });
-                                record_owner_timeline_cmds(&obs_cmds, memory, clock, owner, objectives)?;
-                                let delivered = owner.timeline.latest_observation.clone().unwrap_or(obs);
-                                let _ = feed_tx.send(DuplexFeedItem::Observation(delivered)).await;
+                            Ok(_) => {
+                                let noop = ToolResult {
+                                    call_id,
+                                    effect_id: None,
+                                    ok: false,
+                                    summary: format!("unhandled tool `{name}`"),
+                                    disposition: Some(EffectDisposition::Rejected {
+                                        reason: "no decoded proposal".to_string(),
+                                    }),
+                                    observation: None,
+                                };
+                                let _ = feed_tx.send(DuplexFeedItem::ToolResult(noop)).await;
                             }
-                            _ => {
-                                capture_backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                            Err(err) => {
+                                let bad = ToolResult {
+                                    call_id,
+                                    effect_id: None,
+                                    ok: false,
+                                    summary: err.to_string(),
+                                    disposition: Some(EffectDisposition::Rejected {
+                                        reason: err.to_string(),
+                                    }),
+                                    observation: None,
+                                };
+                                let _ = feed_tx.send(DuplexFeedItem::ToolResult(bad)).await;
                             }
                         }
                     }
-                    _ = capture_tick.tick(), if !is_fixture_mode && capture_rx.is_none() => {
-                        if capture_backoff_until.is_none_or(|until| Instant::now() >= until) {
-                            let perception = Arc::clone(&ports.perception);
-                            let cap_req = CaptureRequest {
-                                monitor_id: hud.monitor.clone(),
-                                roi: None,
-                                max_size: None,
-                                min_acquired_at_us: None,
-                                include_image: true,
-                            };
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            tokio::task::spawn_blocking(move || {
-                                let _ = tx.send(perception.capture(cap_req));
-                            });
-                            capture_rx = Some(rx);
+                    Some(DuplexOutputEvent::ResponseCancelled { .. }) => {
+                        playback_active = false;
+                        turn_had_tool_call = false;
+                    }
+                    Some(DuplexOutputEvent::ResponseDone { .. }) => {
+                        playback_active = false;
+                        playback_item_id += 1;
+                        turns_executed += 1;
+                        let ans_cmds = owner.handle(OwnerEvent::ResponseAnswered {
+                            turn_id: turns_executed as u64,
+                            pure_reply: !turn_had_tool_call,
+                        });
+                        record_owner_timeline_cmds(&ans_cmds, memory, clock, owner, objectives)?;
+                        if let Some(nudge) = objectives.continuation_nudge() {
+                            let _ = feed_tx
+                                .send(DuplexFeedItem::SemanticDiff {
+                                    app_id: None,
+                                    summary: nudge,
+                                    mono_us: clock.now_us(),
+                                })
+                                .await;
                         }
+                        let pos_src = audio_ctrl
+                            .as_ref()
+                            .map_or(PositionSource::Unknown, |c| c.playback_cursor().position_source);
+                        emit_model_activity(&ModelActivityEvent {
+                            role: "duplex",
+                            audio_in_to_audio_out_ms: None,
+                            barge_in_to_silence_ms: None,
+                            position_source: pos_src,
+                            http_ttft_ms: None,
+                            prompt_cache_hit_tokens: None,
+                            input_tokens: None,
+                            output_tokens: None,
+                            reconnects,
+                        });
+                        let should_close = !closing_sent
+                            && (turns_executed >= max_turns
+                                || ((is_fixture_mode || audio_ctrl.is_none())
+                                    && !turn_had_tool_call
+                                    && brain_rx.is_none()));
+                        turn_had_tool_call = false;
+                        if should_close {
+                            closing_sent = true;
+                            let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
+                        }
+                    }
+                    Some(DuplexOutputEvent::SessionResumptionUpdate { handle }) => {
+                        resumption_handle = handle;
+                    }
+                    Some(DuplexOutputEvent::Error(err)) => {
+                        return Err(err.to_string());
+                    }
+                    None => {
+                        out_closed = true;
                     }
                 }
+            }
+            join_res = &mut duplex_task, if !duplex_finished => {
+                duplex_finished = true;
+                match join_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(deskdive_core::ModelError::Cancelled)) => {}
+                    Ok(Err(deskdive_core::ModelError::Connection(msg)))
+                        if !closing_sent
+                            && !session_cancel.is_cancelled()
+                            && turns_executed == 0
+                            && reconnects == 0
+                            && !is_fixture_mode =>
+                    {
+                        // Recoverable connection drop during live non-fixture session: reconnect once,
+                        // falling back cleanly from missing resumption handle to handoff digest.
+                        let _ = msg;
+                        reconnects += 1;
+                        let (new_feed_tx, new_feed_rx) = DuplexFeed::channel(128);
+                        let (new_out_tx, new_out_rx) = DuplexOutput::channel(128);
+                        feed_tx = new_feed_tx;
+                        out_rx = new_out_rx;
+                        duplex_cancel = Cancel::new();
+                        let re_backend = DuplexBackend::from_resolved(duplex_provider, resolved.model_timeout_secs)?;
+                        duplex_task = tokio::spawn(re_backend.run(new_feed_rx, new_out_tx, duplex_cancel.clone()));
+                        duplex_finished = false;
+                        out_closed = false;
+                        if resumption_handle.is_none() {
+                            let digest = build_duplex_handoff_digest(owner, &prompt);
+                            let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::HandoffDigest(digest))).await;
+                        }
+                    }
+                    Ok(Err(err)) => return Err(err.to_string()),
+                    Err(join_err) => return Err(format!("duplex task panicked: {join_err}")),
+                }
+            }
+            cap_res = async {
+                match capture_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if capture_rx.is_some() => {
+                capture_rx = None;
+                match cap_res {
+                    Ok(CaptureOutcome::Ok(obs)) => {
+                        has_observed_geometry = true;
+                        capture_backoff_until = None;
+                        emit_observation(&ObservationEvent {
+                            acquired_mono_us: obs.acquired.mono_us,
+                            roi: obs.roi,
+                            change_ratio: if obs.changed_tiles.is_empty() { 0.0 } else { 1.0 },
+                            encode_duration_ms: 0,
+                            image_bytes: obs.encoded.as_ref().map_or(0, |img| img.bytes.len()),
+                            audio_gaps: 0,
+                        });
+                        // Continuous streaming frames NEVER bump `observation_gen`.
+                        let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
+                            observation: obs.clone(),
+                            target_invalidated: false,
+                        });
+                        record_owner_timeline_cmds(&obs_cmds, memory, clock, owner, objectives)?;
+                        let delivered = owner.timeline.latest_observation.clone().unwrap_or(obs);
+                        let _ = feed_tx.send(DuplexFeedItem::Observation(delivered)).await;
+                    }
+                    _ => {
+                        capture_backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                }
+            }
+            _ = capture_tick.tick(), if !is_fixture_mode && capture_rx.is_none() => {
+                if capture_backoff_until.is_none_or(|until| Instant::now() >= until) {
+                    let perception = Arc::clone(&ports.perception);
+                    let cap_req = CaptureRequest {
+                        monitor_id: hud.monitor.clone(),
+                        roi: None,
+                        max_size: None,
+                        min_acquired_at_us: None,
+                        include_image: true,
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(perception.capture(cap_req));
+                    });
+                    capture_rx = Some(rx);
+                }
+            }
+        }
     }
 
     duplex_cancel.cancel();
